@@ -397,6 +397,64 @@ def infer_app_name(profile_dir: Path, xdg_config: Path, home: Path) -> str:
         return profile_dir.name
 
 
+def get_flatpak_app_id(profile_dir: Path, home: Path) -> str | None:
+    """Return the Flatpak application ID if profile_dir is inside ~/.var/app/<app-id>/."""
+    flatpak_root = home / ".var" / "app"
+    try:
+        rel = profile_dir.resolve().relative_to(flatpak_root.resolve())
+    except (ValueError, OSError):
+        return None
+    return rel.parts[0] if rel.parts else None
+
+
+def is_flatpak_app_running(app_id: str, runtime_dir: Path | None = None) -> bool:
+    """Return True if a Flatpak application instance is currently running."""
+    rt = runtime_dir
+    if rt is None:
+        raw_rt = os.environ.get("XDG_RUNTIME_DIR")
+        if raw_rt:
+            rt = Path(raw_rt)
+
+    if rt is not None:
+        fp_dir = rt / ".flatpak"
+        if fp_dir.is_dir():
+            try:
+                with os.scandir(fp_dir) as it:
+                    entries = list(it)
+            except OSError:
+                entries = []
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                info_file = Path(entry.path) / "info"
+                try:
+                    for line in info_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.strip() == f"name={app_id}":
+                            return True
+                except OSError:
+                    continue
+
+    flatpak_bin = shutil.which("flatpak")
+    if flatpak_bin:
+        try:
+            res = subprocess.run(
+                [flatpak_bin, "ps", "--columns=application"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+                timeout=3,
+            )
+            if res.returncode != 0:
+                return True
+            if app_id in {line.strip() for line in res.stdout.splitlines() if line.strip()}:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            return True
+
+    return False
+
+
 def inspect_lock(
     lock_path: Path,
     current_host: str | None = None,
@@ -423,12 +481,17 @@ def inspect_lock(
         return None
 
     profile_dir = lock_path.parent
+    config_root = xdg_config if xdg_config is not None else get_xdg_config_home()
+    home_root = home if home is not None else Path.home()
+
+    flatpak_app_id = get_flatpak_app_id(profile_dir, home_root)
+    if flatpak_app_id is not None and is_flatpak_app_running(flatpak_app_id):
+        return None
+
     if is_singleton_socket_live(profile_dir):
         return None
 
     present_links = [name for name in SINGLETON_FILES if os.path.islink(profile_dir / name)]
-    config_root = xdg_config if xdg_config is not None else get_xdg_config_home()
-    home_root = home if home is not None else Path.home()
 
     return StaleLock(
         profile_dir=str(profile_dir),

@@ -131,6 +131,28 @@ class ScanAndUnlockTests(unittest.TestCase):
         self.assertEqual(by_dir[str(chrome)].lock_host, "old-laptop")
         self.assertEqual(by_dir[str(chrome)].lock_pid, 10880)
 
+    def test_ignores_live_flatpak_app_even_with_unreachable_sandbox_socket(self) -> None:
+        flatpak = self._make_profile(
+            ".var/app/com.google.Chrome/config/google-chrome",
+            "old-host-3333",
+            base=self.home,
+        )
+        rt = self.root / "runtime"
+        inst = rt / ".flatpak" / "12345"
+        inst.mkdir(parents=True)
+        (inst / "info").write_text("[Application]\nname=com.google.Chrome\n", encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(rt)}, clear=False):
+            stale = plg.scan_profiles(
+                xdg_config=self.xdg_config,
+                home=self.home,
+                include_flatpak=True,
+                current_host="current-host",
+                mounts_file=self.mounts,
+            )
+        self.assertEqual(stale, [])
+        self.assertTrue(os.path.islink(flatpak / "SingletonLock"))
+
     def test_ignores_live_unix_socket(self) -> None:
         chrome = self._make_profile(
             "google-chrome",
