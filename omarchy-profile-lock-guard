@@ -1,0 +1,1349 @@
+#!/usr/bin/env python3
+"""Omarchy Profile Lock Guard — detect and unlock stale Chromium SingletonLock files."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+from dataclasses import asdict, dataclass
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Iterator, Sequence
+
+APP_NAME = "omarchy-profile-lock-guard"
+PLUGIN_ID = "sumoward.profile-lock-guard"
+SERVICE_NAME = "omarchy-profile-lock-guard.service"
+SERVICE_MARKER = "# Managed by omarchy-profile-lock-guard"
+PREWARM_SERVICE = "omarchy-browser-prewarm.service"
+SINGLETON_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+
+NETWORK_FS_TYPES = frozenset({
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "smbfs",
+    "sshfs",
+    "fuse.sshfs",
+    "9p",
+    "afs",
+    "ceph",
+    "glusterfs",
+})
+
+KNOWN_APP_NAMES = {
+    "google-chrome": "Google Chrome",
+    "google-chrome-beta": "Google Chrome Beta",
+    "google-chrome-unstable": "Google Chrome Dev",
+    "chromium": "Chromium",
+    "Brave-Browser": "Brave",
+    "Brave-Browser-Beta": "Brave Beta",
+    "Brave-Browser-Nightly": "Brave Nightly",
+    "Brave-Browser-Origin": "Brave Origin",
+    "microsoft-edge": "Microsoft Edge",
+    "microsoft-edge-beta": "Microsoft Edge Beta",
+    "microsoft-edge-dev": "Microsoft Edge Dev",
+    "vivaldi": "Vivaldi",
+    "opera": "Opera",
+    "helium": "Helium",
+    "obsidian": "Obsidian",
+    "Code": "VS Code",
+    "Code - Insiders": "VS Code Insiders",
+    "Cursor": "Cursor",
+    "discord": "Discord",
+    "Slack": "Slack",
+    "Signal": "Signal",
+    "Element": "Element",
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "scan_interval_seconds": 15,
+    "notify": True,
+    "include_flatpak": True,
+    "unlock_mode": "remove",
+    "auto_unlock": False,
+    "extra_dirs": [],
+}
+
+
+@dataclass(frozen=True)
+class StaleLock:
+    profile_dir: str
+    app_name: str
+    lock_target: str
+    lock_host: str
+    lock_pid: int
+    current_host: str
+    shared_fs: bool
+    singleton_files: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def get_xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+def get_xdg_state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+
+
+def get_config_dir() -> Path:
+    return get_xdg_config_home() / "omarchy" / "profile-lock-guard"
+
+
+def get_state_dir() -> Path:
+    return get_xdg_state_home() / "omarchy" / "profile-lock-guard"
+
+
+def get_config_path() -> Path:
+    return get_config_dir() / "config.json"
+
+
+def get_state_path() -> Path:
+    return get_state_dir() / "state.json"
+
+
+def get_pid_path() -> Path:
+    return get_state_dir() / "daemon.pid"
+
+
+def get_lock_path() -> Path:
+    return get_state_dir() / "state.lock"
+
+
+def get_service_path() -> Path:
+    return get_xdg_config_home() / "systemd" / "user" / SERVICE_NAME
+
+
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o700)
+
+
+@contextlib.contextmanager
+def state_file_lock() -> Iterator[None]:
+    state_dir = get_state_dir()
+    ensure_private_dir(state_dir)
+    lock_file = get_lock_path()
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    ensure_private_dir(path.parent)
+    payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def load_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    path = get_config_path()
+    if not path.is_file():
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+
+    interval = raw.get("scan_interval_seconds")
+    if isinstance(interval, int) and 3 <= interval <= 3600:
+        cfg["scan_interval_seconds"] = interval
+    if isinstance(raw.get("notify"), bool):
+        cfg["notify"] = raw["notify"]
+    if isinstance(raw.get("include_flatpak"), bool):
+        cfg["include_flatpak"] = raw["include_flatpak"]
+    if raw.get("unlock_mode") in ("remove", "repoint"):
+        cfg["unlock_mode"] = raw["unlock_mode"]
+    if isinstance(raw.get("auto_unlock"), bool):
+        cfg["auto_unlock"] = raw["auto_unlock"]
+    extra = raw.get("extra_dirs")
+    if isinstance(extra, list):
+        cfg["extra_dirs"] = [str(item) for item in extra if isinstance(item, str) and item.strip()]
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    with state_file_lock():
+        atomic_write_json(get_config_path(), cfg)
+
+
+def load_state() -> dict[str, Any]:
+    path = get_state_path()
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(updates: dict[str, Any]) -> dict[str, Any]:
+    with state_file_lock():
+        current = load_state()
+        current.update(updates)
+        atomic_write_json(get_state_path(), current)
+        return current
+
+
+def parse_lock_target(target: str) -> tuple[str, int] | None:
+    """Parse Chromium SingletonLock symlink target '<hostname>-<pid>'."""
+    if not target or "-" not in target:
+        return None
+    host, _, pid_str = target.rpartition("-")
+    if not host or not pid_str.isdigit():
+        return None
+    pid = int(pid_str)
+    if pid <= 0:
+        return None
+    return host, pid
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def is_path_on_network_fs(path: Path, mounts_file: Path = Path("/proc/mounts")) -> bool:
+    """Return True if path resides on a network/shared filesystem."""
+    try:
+        resolved = str(path.resolve())
+        lines = mounts_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+
+    best_mount = ""
+    best_fstype = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = _unescape_mount_path(parts[1])
+        fstype = parts[2]
+        if mount_point == "/":
+            matches = resolved.startswith("/")
+        else:
+            matches = resolved == mount_point or resolved.startswith(mount_point + "/")
+        if matches and len(mount_point) > len(best_mount):
+            best_mount = mount_point
+            best_fstype = fstype
+
+    return best_fstype.lower() in NETWORK_FS_TYPES
+
+
+def is_singleton_socket_live(profile_dir: Path, timeout: float = 0.5) -> bool:
+    """Return True if SingletonSocket resolves to an active listening Unix socket."""
+    sock_entry = profile_dir / "SingletonSocket"
+    if not (os.path.islink(sock_entry) or os.path.exists(sock_entry)):
+        return False
+
+    try:
+        resolved = os.path.realpath(sock_entry)
+        st = os.stat(resolved)
+    except OSError:
+        return False
+
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(timeout)
+        client.connect(resolved)
+        return True
+    except OSError as exc:
+        if exc.errno in (
+            errno.ECONNREFUSED,
+            errno.ENOENT,
+            errno.ENOTDIR,
+            errno.ENOTSOCK,
+        ):
+            return False
+        # Fail-safe: EACCES/EPERM/EAGAIN/EISCONN -> treat as live so we never break an active browser.
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            client.close()
+
+
+def _scan_dir_for_locks(base_dir: Path, max_depth: int, found: list[Path]) -> None:
+    """Scan base_dir up to max_depth levels for SingletonLock symlinks without following symlinks."""
+    if not base_dir.is_dir() or os.path.islink(base_dir):
+        return
+
+    def _walk(current: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            return
+
+        for entry in entries:
+            if entry.name == "SingletonLock":
+                if depth >= 1 and entry.is_symlink():
+                    found.append(Path(entry.path))
+                continue
+            if depth < max_depth and entry.is_dir(follow_symlinks=False):
+                _walk(Path(entry.path), depth + 1)
+
+    _walk(base_dir, 0)
+
+
+def discover_singleton_locks(
+    xdg_config: Path | None = None,
+    home: Path | None = None,
+    include_flatpak: bool = True,
+    extra_dirs: Sequence[str] = (),
+) -> list[Path]:
+    """Find SingletonLock symlinks in standard Chromium/Electron, Flatpak, and extra dirs."""
+    config_root = xdg_config if xdg_config is not None else get_xdg_config_home()
+    home_root = home if home is not None else Path.home()
+
+    candidates: list[Path] = []
+    # Match upstream Omarchy #21634: 1 or 2 levels under XDG_CONFIG_HOME
+    _scan_dir_for_locks(config_root, max_depth=2, found=candidates)
+
+    if include_flatpak:
+        flatpak_apps = home_root / ".var" / "app"
+        if flatpak_apps.is_dir() and not os.path.islink(flatpak_apps):
+            try:
+                with os.scandir(flatpak_apps) as it:
+                    app_entries = list(it)
+            except OSError:
+                app_entries = []
+            for app_entry in app_entries:
+                if app_entry.is_dir(follow_symlinks=False):
+                    _scan_dir_for_locks(Path(app_entry.path) / "config", max_depth=2, found=candidates)
+
+    for raw_dir in extra_dirs:
+        extra_path = Path(raw_dir).expanduser()
+        direct = extra_path / "SingletonLock"
+        if os.path.islink(direct):
+            candidates.append(direct)
+        _scan_dir_for_locks(extra_path, max_depth=1, found=candidates)
+
+    seen_dirs: set[str] = set()
+    unique: list[Path] = []
+    for lock_path in sorted(candidates, key=lambda p: str(p)):
+        try:
+            key = os.path.realpath(lock_path.parent)
+        except OSError:
+            key = str(lock_path.parent)
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            unique.append(lock_path)
+    return unique
+
+
+def infer_app_name(profile_dir: Path, xdg_config: Path, home: Path) -> str:
+    """Return a readable application name for a browser/Electron profile directory."""
+    if profile_dir.name in KNOWN_APP_NAMES:
+        return KNOWN_APP_NAMES[profile_dir.name]
+
+    flatpak_root = home / ".var" / "app"
+    try:
+        rel_fp = profile_dir.relative_to(flatpak_root)
+        app_id = rel_fp.parts[0]
+        leaf = KNOWN_APP_NAMES.get(profile_dir.name, profile_dir.name)
+        return f"{leaf} ({app_id})"
+    except ValueError:
+        pass
+
+    try:
+        rel_cfg = profile_dir.relative_to(xdg_config)
+        return str(rel_cfg)
+    except ValueError:
+        return profile_dir.name
+
+
+def inspect_lock(
+    lock_path: Path,
+    current_host: str | None = None,
+    xdg_config: Path | None = None,
+    home: Path | None = None,
+    mounts_file: Path = Path("/proc/mounts"),
+) -> StaleLock | None:
+    """Inspect one SingletonLock symlink; return StaleLock if foreign-host with dead socket."""
+    if not os.path.islink(lock_path):
+        return None
+
+    try:
+        target = os.readlink(lock_path)
+    except OSError:
+        return None
+
+    parsed = parse_lock_target(target)
+    if parsed is None:
+        return None
+    lock_host, lock_pid = parsed
+
+    host_now = current_host if current_host is not None else socket.gethostname()
+    if lock_host == host_now:
+        return None
+
+    profile_dir = lock_path.parent
+    if is_singleton_socket_live(profile_dir):
+        return None
+
+    present_links = [name for name in SINGLETON_FILES if os.path.islink(profile_dir / name)]
+    config_root = xdg_config if xdg_config is not None else get_xdg_config_home()
+    home_root = home if home is not None else Path.home()
+
+    return StaleLock(
+        profile_dir=str(profile_dir),
+        app_name=infer_app_name(profile_dir, config_root, home_root),
+        lock_target=target,
+        lock_host=lock_host,
+        lock_pid=lock_pid,
+        current_host=host_now,
+        shared_fs=is_path_on_network_fs(profile_dir, mounts_file=mounts_file),
+        singleton_files=present_links,
+    )
+
+
+def scan_profiles(
+    xdg_config: Path | None = None,
+    home: Path | None = None,
+    include_flatpak: bool = True,
+    extra_dirs: Sequence[str] = (),
+    current_host: str | None = None,
+    mounts_file: Path = Path("/proc/mounts"),
+) -> list[StaleLock]:
+    """Scan configured directories and return all stale foreign-host locks."""
+    locks = discover_singleton_locks(
+        xdg_config=xdg_config,
+        home=home,
+        include_flatpak=include_flatpak,
+        extra_dirs=extra_dirs,
+    )
+    stale: list[StaleLock] = []
+    for lock_path in locks:
+        item = inspect_lock(
+            lock_path,
+            current_host=current_host,
+            xdg_config=xdg_config,
+            home=home,
+            mounts_file=mounts_file,
+        )
+        if item is not None:
+            stale.append(item)
+    return stale
+
+
+def unlock_profile(
+    profile_dir: Path,
+    *,
+    mode: str = "remove",
+    allow_shared_fs: bool = False,
+    dry_run: bool = False,
+    current_host: str | None = None,
+    xdg_config: Path | None = None,
+    home: Path | None = None,
+    mounts_file: Path = Path("/proc/mounts"),
+) -> dict[str, Any]:
+    """Safely unlock a single stale foreign-host profile directory."""
+    if mode not in ("remove", "repoint"):
+        return {
+            "ok": False,
+            "profile_dir": str(profile_dir),
+            "reason": f"Unsupported unlock mode: {mode}",
+        }
+
+    lock_path = profile_dir / "SingletonLock"
+    stale = inspect_lock(
+        lock_path,
+        current_host=current_host,
+        xdg_config=xdg_config,
+        home=home,
+        mounts_file=mounts_file,
+    )
+    if stale is None:
+        return {
+            "ok": False,
+            "profile_dir": str(profile_dir),
+            "reason": "No stale foreign-host SingletonLock found (missing, local host, or live socket).",
+        }
+
+    if stale.shared_fs and not allow_shared_fs:
+        return {
+            "ok": False,
+            "profile_dir": str(profile_dir),
+            "app_name": stale.app_name,
+            "reason": "Profile is on a network filesystem; pass --allow-shared-fs to override.",
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "mode": mode,
+            "profile_dir": str(profile_dir),
+            "app_name": stale.app_name,
+            "lock_host": stale.lock_host,
+            "lock_pid": stale.lock_pid,
+            "affected_files": stale.singleton_files if mode == "remove" else ["SingletonLock"],
+        }
+
+    if mode == "remove":
+        removed: list[str] = []
+        for name in SINGLETON_FILES:
+            candidate = profile_dir / name
+            if os.path.islink(candidate):
+                try:
+                    os.unlink(candidate)
+                    removed.append(name)
+                except OSError as exc:
+                    return {
+                        "ok": False,
+                        "profile_dir": str(profile_dir),
+                        "app_name": stale.app_name,
+                        "reason": f"Failed to remove {name}: {exc}",
+                        "removed": removed,
+                    }
+        return {
+            "ok": True,
+            "dry_run": False,
+            "mode": "remove",
+            "profile_dir": str(profile_dir),
+            "app_name": stale.app_name,
+            "lock_host": stale.lock_host,
+            "lock_pid": stale.lock_pid,
+            "removed": removed,
+        }
+
+    # mode == "repoint"
+    new_target = f"{stale.current_host}-{stale.lock_pid}"
+    tmp_link = profile_dir / f".SingletonLock.repoint.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        os.symlink(new_target, tmp_link)
+        os.replace(tmp_link, lock_path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            if os.path.islink(tmp_link):
+                os.unlink(tmp_link)
+        return {
+            "ok": False,
+            "profile_dir": str(profile_dir),
+            "app_name": stale.app_name,
+            "reason": f"Failed to repoint SingletonLock: {exc}",
+        }
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "mode": "repoint",
+        "profile_dir": str(profile_dir),
+        "app_name": stale.app_name,
+        "lock_host": stale.lock_host,
+        "lock_pid": stale.lock_pid,
+        "new_target": new_target,
+    }
+
+
+def reset_failed_prewarm_service() -> bool:
+    """Best-effort reset of omarchy-browser-prewarm.service if it hit its start limit."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        check = subprocess.run(
+            ["systemctl", "--user", "is-failed", "--quiet", PREWARM_SERVICE],
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+        if check.returncode == 0:
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", PREWARM_SERVICE],
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def is_prewarm_service_failed() -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-failed", "--quiet", PREWARM_SERVICE],
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def send_info_notification(title: str, body: str) -> bool:
+    """Send a non-interactive informational desktop notification."""
+    if shutil.which("omarchy-notification-send"):
+        try:
+            subprocess.run(
+                ["omarchy-notification-send", title, body],
+                check=False,
+                timeout=5,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("notify-send"):
+        try:
+            subprocess.run(
+                [
+                    "notify-send",
+                    "--app-name=Profile Lock Guard",
+                    "--icon=dialog-information",
+                    title,
+                    body,
+                ],
+                check=False,
+                timeout=5,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def _handle_notification_action(
+    lock: StaleLock,
+    mode: str,
+    on_unlocked: Any | None = None,
+) -> None:
+    """Send an interactive notification with an Unlock action and handle the user's click."""
+    title = f"Browser profile locked by {lock.lock_host}"
+    body = (
+        f"{lock.app_name} cannot start because its SingletonLock names "
+        f'"{lock.lock_host}" (PID {lock.lock_pid}) instead of "{lock.current_host}".'
+    )
+    if lock.shared_fs:
+        body += " Warning: profile is on a network filesystem."
+
+    notify_send = shutil.which("notify-send")
+    if notify_send and not lock.shared_fs:
+        try:
+            proc = subprocess.run(
+                [
+                    notify_send,
+                    "--app-name=Profile Lock Guard",
+                    "--urgency=critical",
+                    "--icon=dialog-warning",
+                    "--action=unlock=Unlock profile",
+                    title,
+                    body,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=300,
+            )
+            if proc.returncode == 0 and proc.stdout.strip() == "unlock":
+                res = unlock_profile(Path(lock.profile_dir), mode=mode)
+                if res.get("ok"):
+                    reset_failed_prewarm_service()
+                    send_info_notification(
+                        f"Unlocked {lock.app_name}",
+                        f'Cleared stale profile lock from "{lock.lock_host}". You can launch {lock.app_name} now.',
+                    )
+                    if callable(on_unlocked):
+                        on_unlocked(lock)
+                else:
+                    send_info_notification(
+                        f"Could not unlock {lock.app_name}",
+                        str(res.get("reason", "Unknown error")),
+                    )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if shutil.which("omarchy-notification-send"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["omarchy-notification-send", title, body],
+                check=False,
+                timeout=5,
+            )
+            return
+
+    if notify_send:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [
+                    notify_send,
+                    "--app-name=Profile Lock Guard",
+                    "--urgency=critical",
+                    "--icon=dialog-warning",
+                    title,
+                    body,
+                ],
+                check=False,
+                timeout=5,
+            )
+
+
+def dispatch_notification(
+    lock: StaleLock,
+    mode: str,
+    blocking: bool = False,
+    on_unlocked: Any | None = None,
+) -> None:
+    if blocking:
+        _handle_notification_action(lock, mode=mode, on_unlocked=on_unlocked)
+    else:
+        thread = threading.Thread(
+            target=_handle_notification_action,
+            args=(lock, mode, on_unlocked),
+            daemon=True,
+        )
+        thread.start()
+
+
+def _read_proc_starttime(pid: int) -> str | None:
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 2 :].split()
+    if len(fields) < 20:
+        return None
+    return fields[19]
+
+
+def _verify_daemon_pid(pid: int, expected_starttime: str | None) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    if APP_NAME not in cmdline:
+        return False
+    if expected_starttime is not None:
+        actual = _read_proc_starttime(pid)
+        if actual != expected_starttime:
+            return False
+    return True
+
+
+def read_running_daemon_pid() -> int | None:
+    pid_path = get_pid_path()
+    if not pid_path.is_file():
+        return None
+    try:
+        data = json.loads(pid_path.read_text(encoding="utf-8"))
+        pid = int(data["pid"])
+        starttime = data.get("starttime")
+    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        return None
+    if _verify_daemon_pid(pid, starttime):
+        return pid
+    return None
+
+
+def write_daemon_pid(pid: int) -> None:
+    payload = {
+        "pid": pid,
+        "starttime": _read_proc_starttime(pid),
+    }
+    atomic_write_json(get_pid_path(), payload)
+
+
+def clear_daemon_pid(expected_pid: int | None = None) -> None:
+    pid_path = get_pid_path()
+    if expected_pid is not None:
+        current = read_running_daemon_pid()
+        if current is not None and current != expected_pid:
+            return
+    with contextlib.suppress(OSError):
+        pid_path.unlink()
+
+
+def is_service_installed() -> bool:
+    unit = get_service_path()
+    if not unit.is_file():
+        return False
+    try:
+        return SERVICE_MARKER in unit.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def is_service_active() -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME],
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def is_daemon_running() -> bool:
+    return read_running_daemon_pid() is not None or is_service_active()
+
+
+def _wait_pid_exit(pid: int, timeout: float = 5.0) -> bool:
+    """Wait for pid to exit using pidfd when available, falling back to polling."""
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if callable(pidfd_open):
+        try:
+            pfd = pidfd_open(pid, 0)
+        except OSError as exc:
+            return exc.errno == errno.ESRCH
+        try:
+            poller = select.poll()
+            poller.register(pfd, select.POLLIN)
+            events = poller.poll(int(timeout * 1000))
+            return bool(events)
+        finally:
+            os.close(pfd)
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def build_service_unit(program_path: Path) -> str:
+    return (
+        f"{SERVICE_MARKER}\n"
+        "[Unit]\n"
+        "Description=Omarchy Profile Lock Guard (detect stale Chromium SingletonLock files)\n"
+        "After=graphical-session.target\n"
+        "PartOf=graphical-session.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={program_path} watch\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=graphical-session.target\n"
+    )
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    stale = scan_profiles(
+        include_flatpak=cfg["include_flatpak"],
+        extra_dirs=cfg["extra_dirs"],
+    )
+    save_state({
+        "last_scan": int(time.time()),
+        "stale_locks": [item.to_dict() for item in stale],
+        "current_host": socket.gethostname(),
+    })
+
+    if args.notify:
+        for item in stale:
+            dispatch_notification(item, mode=cfg["unlock_mode"], blocking=args.wait_action)
+
+    if args.json:
+        print(json.dumps({
+            "current_host": socket.gethostname(),
+            "stale_count": len(stale),
+            "stale_locks": [item.to_dict() for item in stale],
+        }, indent=2))
+    else:
+        if not stale:
+            print(f"No stale foreign-host SingletonLock files found (host: {socket.gethostname()}).")
+        else:
+            for item in stale:
+                warn = " [network-fs]" if item.shared_fs else ""
+                print(
+                    f"STALE: {item.app_name} ({item.profile_dir}) — "
+                    f"locked by {item.lock_host} (PID {item.lock_pid}){warn}"
+                )
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    mode = args.mode or cfg["unlock_mode"]
+    results: list[dict[str, Any]] = []
+
+    if args.all:
+        stale = scan_profiles(
+            include_flatpak=cfg["include_flatpak"],
+            extra_dirs=cfg["extra_dirs"],
+        )
+        for item in stale:
+            results.append(
+                unlock_profile(
+                    Path(item.profile_dir),
+                    mode=mode,
+                    allow_shared_fs=args.allow_shared_fs,
+                    dry_run=args.dry_run,
+                )
+            )
+    elif args.profile_dir:
+        results.append(
+            unlock_profile(
+                Path(args.profile_dir).expanduser(),
+                mode=mode,
+                allow_shared_fs=args.allow_shared_fs,
+                dry_run=args.dry_run,
+            )
+        )
+    else:
+        print("Specify a profile directory or pass --all.", file=sys.stderr)
+        return 2
+
+    unlocked_now = sum(1 for r in results if r.get("ok") and not r.get("dry_run"))
+    if unlocked_now > 0:
+        reset_failed_prewarm_service()
+        stale_after = scan_profiles(
+            include_flatpak=cfg["include_flatpak"],
+            extra_dirs=cfg["extra_dirs"],
+        )
+        prev = load_state()
+        save_state({
+            "last_scan": int(time.time()),
+            "stale_locks": [item.to_dict() for item in stale_after],
+            "unlocked_count": int(prev.get("unlocked_count", 0)) + unlocked_now,
+        })
+
+    if args.json:
+        print(json.dumps({"results": results, "unlocked": unlocked_now}, indent=2))
+    else:
+        if not results:
+            print("No stale foreign-host profile locks to unlock.")
+        for res in results:
+            if res.get("ok"):
+                prefix = "[dry-run] Would unlock" if res.get("dry_run") else "Unlocked"
+                print(f"{prefix} {res.get('app_name', res['profile_dir'])} ({res['mode']})")
+            else:
+                print(f"Skipped {res['profile_dir']}: {res.get('reason')}", file=sys.stderr)
+
+    if any(not r.get("ok") for r in results):
+        return 1
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    existing = read_running_daemon_pid()
+    if existing is not None and existing != os.getpid():
+        print(f"Daemon already running (PID {existing}).", file=sys.stderr)
+        return 1
+
+    stop_event = threading.Event()
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    write_daemon_pid(os.getpid())
+    notified: set[tuple[str, str]] = set()
+    prewarm_was_failed = False
+
+    def _on_unlocked_callback(lock: StaleLock) -> None:
+        cfg_now = load_config()
+        stale_now = scan_profiles(
+            include_flatpak=cfg_now["include_flatpak"],
+            extra_dirs=cfg_now["extra_dirs"],
+        )
+        prev = load_state()
+        save_state({
+            "last_scan": int(time.time()),
+            "stale_locks": [item.to_dict() for item in stale_now],
+            "unlocked_count": int(prev.get("unlocked_count", 0)) + 1,
+        })
+        notified.discard((lock.profile_dir, lock.lock_target))
+
+    try:
+        while not stop_event.is_set():
+            cfg = load_config()
+            interval = args.interval if args.interval is not None else cfg["scan_interval_seconds"]
+
+            prewarm_failed = is_prewarm_service_failed()
+            if prewarm_failed and not prewarm_was_failed:
+                # Re-notify if browser prewarm just failed so the user sees why immediately.
+                notified.clear()
+            prewarm_was_failed = prewarm_failed
+
+            stale = scan_profiles(
+                include_flatpak=cfg["include_flatpak"],
+                extra_dirs=cfg["extra_dirs"],
+            )
+
+            unlocked_this_pass = 0
+            remaining: list[StaleLock] = []
+            for item in stale:
+                if cfg["auto_unlock"] and not item.shared_fs:
+                    res = unlock_profile(Path(item.profile_dir), mode=cfg["unlock_mode"])
+                    if res.get("ok"):
+                        unlocked_this_pass += 1
+                        if cfg["notify"]:
+                            send_info_notification(
+                                f"Auto-unlocked {item.app_name}",
+                                f'Cleared stale SingletonLock from "{item.lock_host}".',
+                            )
+                        continue
+                remaining.append(item)
+
+            if unlocked_this_pass > 0:
+                reset_failed_prewarm_service()
+
+            active_keys = {(item.profile_dir, item.lock_target) for item in remaining}
+            notified.intersection_update(active_keys)
+
+            if cfg["notify"]:
+                for item in remaining:
+                    key = (item.profile_dir, item.lock_target)
+                    if key not in notified:
+                        notified.add(key)
+                        dispatch_notification(
+                            item,
+                            mode=cfg["unlock_mode"],
+                            blocking=False,
+                            on_unlocked=_on_unlocked_callback,
+                        )
+
+            prev = load_state()
+            save_state({
+                "last_scan": int(time.time()),
+                "stale_locks": [item.to_dict() for item in remaining],
+                "current_host": socket.gethostname(),
+                "unlocked_count": int(prev.get("unlocked_count", 0)) + unlocked_this_pass,
+                "prewarm_failed": prewarm_failed,
+            })
+
+            if args.once:
+                break
+            stop_event.wait(timeout=max(3, interval))
+    finally:
+        clear_daemon_pid(expected_pid=os.getpid())
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    running = is_daemon_running()
+    service_installed = is_service_installed()
+    stale = scan_profiles(
+        include_flatpak=cfg["include_flatpak"],
+        extra_dirs=cfg["extra_dirs"],
+    )
+    prev = load_state()
+    unlocked_count = int(prev.get("unlocked_count", 0))
+    stale_count = len(stale)
+
+    if stale_count > 0:
+        mode = "alert"
+        icon = f"󰌾 {stale_count}"
+        label = f"{stale_count} Stale"
+        hosts = sorted({item.lock_host for item in stale})
+        tooltip = (
+            f"Profile Lock Guard: {stale_count} stale browser profile lock(s) "
+            f"from {', '.join(hosts)}. Click to unlock."
+        )
+    elif running:
+        mode = "active"
+        icon = "󰌿"
+        label = "Watching"
+        tooltip = f"Profile Lock Guard: all browser profiles clean on {socket.gethostname()}."
+    else:
+        mode = "stopped"
+        icon = "󰌿"
+        label = "Stopped"
+        tooltip = "Profile Lock Guard: watcher stopped. Click to scan or start."
+
+    payload = {
+        "mode": mode,
+        "running": running,
+        "stale_count": stale_count,
+        "stale_locks": [item.to_dict() for item in stale],
+        "unlocked_count": unlocked_count,
+        "current_host": socket.gethostname(),
+        "notify": cfg["notify"],
+        "include_flatpak": cfg["include_flatpak"],
+        "auto_unlock": cfg["auto_unlock"],
+        "unlock_mode": cfg["unlock_mode"],
+        "scan_interval_seconds": cfg["scan_interval_seconds"],
+        "service_installed": service_installed,
+        "service_command": f"{APP_NAME} install-service",
+        "icon": icon,
+        "label": label,
+        "tooltip": tooltip,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Profile Lock Guard: {label} (running={running}, stale={stale_count}, unlocked={unlocked_count})")
+    return 0
+
+
+def cmd_start(_args: argparse.Namespace) -> int:
+    if is_daemon_running():
+        return 0
+    if is_service_installed() and shutil.which("systemctl"):
+        res = subprocess.run(["systemctl", "--user", "start", SERVICE_NAME], check=False)
+        return res.returncode
+
+    program = str(Path(__file__).resolve())
+    subprocess.Popen(
+        [sys.executable, program, "watch"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if read_running_daemon_pid() is not None:
+            return 0
+        time.sleep(0.05)
+    return 0
+
+
+def cmd_stop(_args: argparse.Namespace) -> int:
+    if is_service_active() and shutil.which("systemctl"):
+        res = subprocess.run(["systemctl", "--user", "stop", SERVICE_NAME], check=False)
+        if res.returncode != 0:
+            return res.returncode
+
+    pid = read_running_daemon_pid()
+    if pid is None:
+        clear_daemon_pid()
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        clear_daemon_pid()
+        return 0
+
+    if not _wait_pid_exit(pid, timeout=5.0):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        _wait_pid_exit(pid, timeout=2.0)
+    clear_daemon_pid()
+    return 0
+
+
+def cmd_toggle(args: argparse.Namespace) -> int:
+    if is_daemon_running():
+        return cmd_stop(args)
+    return cmd_start(args)
+
+
+def cmd_set_config(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    key = args.key
+    val = args.value
+
+    if key in ("notify", "include_flatpak", "auto_unlock"):
+        if val == "toggle":
+            cfg[key] = not bool(cfg[key])
+        elif val.lower() in ("true", "1", "on", "yes"):
+            cfg[key] = True
+        elif val.lower() in ("false", "0", "off", "no"):
+            cfg[key] = False
+        else:
+            print(f"Invalid boolean value for {key}: {val}", file=sys.stderr)
+            return 2
+    elif key == "unlock_mode":
+        if val not in ("remove", "repoint"):
+            print("unlock_mode must be 'remove' or 'repoint'.", file=sys.stderr)
+            return 2
+        cfg[key] = val
+    elif key == "scan_interval_seconds":
+        try:
+            parsed = int(val)
+        except ValueError:
+            print("scan_interval_seconds must be an integer.", file=sys.stderr)
+            return 2
+        if not (3 <= parsed <= 3600):
+            print("scan_interval_seconds must be between 3 and 3600.", file=sys.stderr)
+            return 2
+        cfg[key] = parsed
+    else:
+        print(f"Unknown config key: {key}", file=sys.stderr)
+        return 2
+
+    save_config(cfg)
+    return 0
+
+
+def cmd_install_service(args: argparse.Namespace) -> int:
+    unit_path = get_service_path()
+    if unit_path.exists() or os.path.islink(unit_path):
+        if os.path.islink(unit_path) or SERVICE_MARKER not in unit_path.read_text(encoding="utf-8"):
+            print(f"Refusing to overwrite unmanaged unit file: {unit_path}", file=sys.stderr)
+            return 1
+
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    program_path = Path(args.program).resolve() if args.program else Path(__file__).resolve()
+    content = build_service_unit(program_path)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{SERVICE_NAME}.", dir=str(unit_path.parent))
+    try:
+        os.chmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, unit_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+    if shutil.which("systemctl"):
+        reload_res = subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        if reload_res.returncode != 0:
+            return reload_res.returncode
+        if args.enable:
+            en_res = subprocess.run(["systemctl", "--user", "enable", "--now", SERVICE_NAME], check=False)
+            return en_res.returncode
+    return 0
+
+
+def cmd_uninstall_service(_args: argparse.Namespace) -> int:
+    unit_path = get_service_path()
+    if not unit_path.exists() and not os.path.islink(unit_path):
+        return 0
+    if os.path.islink(unit_path) or SERVICE_MARKER not in unit_path.read_text(encoding="utf-8"):
+        print(f"Refusing to remove unmanaged unit file: {unit_path}", file=sys.stderr)
+        return 1
+
+    if shutil.which("systemctl"):
+        res = subprocess.run(["systemctl", "--user", "disable", "--now", SERVICE_NAME], check=False)
+        if res.returncode != 0:
+            print(
+                f"Failed to stop/disable {SERVICE_NAME}; preserving {unit_path}.",
+                file=sys.stderr,
+            )
+            return res.returncode
+
+    unit_path.unlink()
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Detect and unlock stale Chromium/Electron SingletonLock files after hostname changes.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_scan = sub.add_parser("scan", help="Scan browser profile directories for stale foreign-host locks.")
+    p_scan.add_argument("--json", action="store_true", help="Output JSON.")
+    p_scan.add_argument("--notify", action="store_true", help="Send desktop notifications for stale locks.")
+    p_scan.add_argument("--wait-action", action="store_true", help="Wait for interactive notification action.")
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_unlock = sub.add_parser("unlock", help="Safely unlock stale foreign-host profile(s).")
+    p_unlock.add_argument("profile_dir", nargs="?", help="Specific profile directory to unlock.")
+    p_unlock.add_argument("--all", action="store_true", help="Unlock all detected stale profiles.")
+    p_unlock.add_argument("--mode", choices=("remove", "repoint"), help="Unlock strategy (default: config).")
+    p_unlock.add_argument("--allow-shared-fs", action="store_true", help="Allow unlocking profiles on network filesystems.")
+    p_unlock.add_argument("--dry-run", action="store_true", help="Show what would be unlocked without modifying files.")
+    p_unlock.add_argument("--json", action="store_true", help="Output JSON.")
+    p_unlock.set_defaults(func=cmd_unlock)
+
+    p_watch = sub.add_parser("watch", help="Run background watcher daemon.")
+    p_watch.add_argument("--interval", type=int, default=None, help="Override scan interval in seconds.")
+    p_watch.add_argument("--once", action="store_true", help="Run a single watch pass and exit.")
+    p_watch.set_defaults(func=cmd_watch)
+
+    p_status = sub.add_parser("status", help="Show daemon and stale-lock status.")
+    p_status.add_argument("--json", action="store_true", help="Output JSON.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_start = sub.add_parser("start", help="Start the watcher daemon.")
+    p_start.set_defaults(func=cmd_start)
+
+    p_stop = sub.add_parser("stop", help="Stop the watcher daemon.")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_toggle = sub.add_parser("toggle", help="Toggle the watcher daemon.")
+    p_toggle.set_defaults(func=cmd_toggle)
+
+    p_cfg = sub.add_parser("set-config", help="Update a configuration setting.")
+    p_cfg.add_argument("key", help="Config key (notify, include_flatpak, auto_unlock, unlock_mode, scan_interval_seconds).")
+    p_cfg.add_argument("value", help="New value (or 'toggle' for booleans).")
+    p_cfg.set_defaults(func=cmd_set_config)
+
+    p_inst = sub.add_parser("install-service", help="Install managed systemd user service.")
+    p_inst.add_argument("--enable", action="store_true", help="Enable and start service immediately.")
+    p_inst.add_argument("--program", default=None, help="Override executable path in ExecStart.")
+    p_inst.set_defaults(func=cmd_install_service)
+
+    p_uninst = sub.add_parser("uninstall-service", help="Remove managed systemd user service.")
+    p_uninst.set_defaults(func=cmd_uninstall_service)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
