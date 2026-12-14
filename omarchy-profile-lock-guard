@@ -248,12 +248,13 @@ def _unescape_mount_path(raw: str) -> str:
 
 
 def is_path_on_network_fs(path: Path, mounts_file: Path = Path("/proc/mounts")) -> bool:
-    """Return True if path resides on a network/shared filesystem."""
+    """Return True if path resides on a network/shared filesystem (fail-safe on errors)."""
     try:
         resolved = str(path.resolve())
         lines = mounts_file.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return False
+        # Fail-safe: unreadable mount table or path -> treat as shared/uncertain.
+        return True
 
     best_mount = ""
     best_fstype = ""
@@ -271,20 +272,30 @@ def is_path_on_network_fs(path: Path, mounts_file: Path = Path("/proc/mounts")) 
             best_mount = mount_point
             best_fstype = fstype
 
+    if not best_mount:
+        return True
     return best_fstype.lower() in NETWORK_FS_TYPES
 
 
 def is_singleton_socket_live(profile_dir: Path, timeout: float = 0.5) -> bool:
-    """Return True if SingletonSocket resolves to an active listening Unix socket."""
+    """Return True if SingletonSocket resolves to an active or inaccessible Unix socket."""
     sock_entry = profile_dir / "SingletonSocket"
-    if not (os.path.islink(sock_entry) or os.path.exists(sock_entry)):
-        return False
+    try:
+        os.lstat(sock_entry)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        # Fail-safe: inaccessible entry metadata -> treat as live/uncertain.
+        return True
 
     try:
         resolved = os.path.realpath(sock_entry)
         st = os.stat(resolved)
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        # Fail-safe: EACCES/EPERM/ELOOP/etc. -> treat as live/uncertain.
+        return True
 
     if not stat.S_ISSOCK(st.st_mode):
         return False
@@ -443,7 +454,7 @@ def is_flatpak_app_running(app_id: str, runtime_dir: Path | None = None) -> bool
                 with os.scandir(fp_dir) as it:
                     entries = list(it)
             except OSError:
-                entries = []
+                return True
             for entry in entries:
                 if not entry.is_dir(follow_symlinks=False):
                     continue
@@ -553,6 +564,18 @@ def scan_profiles(
     return stale
 
 
+def _snapshot_singleton_link(path: Path) -> tuple[int, int, int, str] | None:
+    """Capture symlink identity (dev, ino, mtime_ns, target) without following it."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISLNK(st.st_mode):
+            return None
+        target = os.readlink(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, target)
+
+
 def unlock_profile(
     profile_dir: Path,
     *,
@@ -573,6 +596,9 @@ def unlock_profile(
         }
 
     lock_path = profile_dir / "SingletonLock"
+    initial_snapshots = {name: _snapshot_singleton_link(profile_dir / name) for name in SINGLETON_FILES}
+    lock_snapshot = initial_snapshots["SingletonLock"]
+
     stale = inspect_lock(
         lock_path,
         current_host=current_host,
@@ -580,11 +606,11 @@ def unlock_profile(
         home=home,
         mounts_file=mounts_file,
     )
-    if stale is None:
+    if stale is None or lock_snapshot is None or lock_snapshot[3] != stale.lock_target:
         return {
             "ok": False,
             "profile_dir": str(profile_dir),
-            "reason": "No stale foreign-host SingletonLock found (missing, local host, or live socket).",
+            "reason": "No stale foreign-host SingletonLock found (missing, local host, live socket, or changed during inspection).",
         }
 
     if stale.shared_fs and not allow_shared_fs:
@@ -592,7 +618,7 @@ def unlock_profile(
             "ok": False,
             "profile_dir": str(profile_dir),
             "app_name": stale.app_name,
-            "reason": "Profile is on a network filesystem; pass --allow-shared-fs to override.",
+            "reason": "Profile is on a network filesystem (or mount table could not be verified); pass --allow-shared-fs to override.",
         }
 
     if dry_run:
@@ -607,22 +633,43 @@ def unlock_profile(
             "affected_files": stale.singleton_files if mode == "remove" else ["SingletonLock"],
         }
 
+    def _lock_still_unchanged() -> bool:
+        if _snapshot_singleton_link(lock_path) != lock_snapshot:
+            return False
+        if is_singleton_socket_live(profile_dir):
+            return False
+        return True
+
     if mode == "remove":
+        # Remove companion symlinks first while the stale SingletonLock still
+        # blocks a newly starting Chromium instance from acquiring the profile,
+        # then remove SingletonLock last after re-verifying its snapshot.
+        removal_order = ("SingletonSocket", "SingletonCookie", "SingletonLock")
         removed: list[str] = []
-        for name in SINGLETON_FILES:
+        for name in removal_order:
+            expected_snap = initial_snapshots.get(name)
+            if expected_snap is None:
+                continue
             candidate = profile_dir / name
-            if os.path.islink(candidate):
-                try:
-                    os.unlink(candidate)
-                    removed.append(name)
-                except OSError as exc:
-                    return {
-                        "ok": False,
-                        "profile_dir": str(profile_dir),
-                        "app_name": stale.app_name,
-                        "reason": f"Failed to remove {name}: {exc}",
-                        "removed": removed,
-                    }
+            if not _lock_still_unchanged() or _snapshot_singleton_link(candidate) != expected_snap:
+                return {
+                    "ok": False,
+                    "profile_dir": str(profile_dir),
+                    "app_name": stale.app_name,
+                    "reason": f"{name} or SingletonLock changed before cleanup; skipped to avoid disrupting an active browser.",
+                    "removed": removed,
+                }
+            try:
+                os.unlink(candidate)
+                removed.append(name)
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "profile_dir": str(profile_dir),
+                    "app_name": stale.app_name,
+                    "reason": f"Failed to remove {name}: {exc}",
+                    "removed": removed,
+                }
         return {
             "ok": True,
             "dry_run": False,
@@ -640,6 +687,15 @@ def unlock_profile(
     tmp_link = profile_dir / f".SingletonLock.repoint.{os.getpid()}.{time.monotonic_ns()}"
     try:
         os.symlink(new_target, tmp_link)
+        if not _lock_still_unchanged():
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_link)
+            return {
+                "ok": False,
+                "profile_dir": str(profile_dir),
+                "app_name": stale.app_name,
+                "reason": "SingletonLock changed before repoint; skipped to avoid disrupting an active browser.",
+            }
         os.replace(tmp_link, lock_path)
     except OSError as exc:
         with contextlib.suppress(OSError):
