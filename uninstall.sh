@@ -7,6 +7,7 @@ bin=$HOME/.local/bin/omarchy-profile-lock-guard
 program=$HOME/.local/share/omarchy-profile-lock-guard/omarchy-profile-lock-guard
 plugin=sumoward.profile-lock-guard
 
+"$root/omarchy-profile-lock-guard" uninstall-service >/dev/null 2>&1 || true
 "$root/omarchy-profile-lock-guard" stop >/dev/null 2>&1 || true
 
 if [[ -L $bin && $(readlink -- "$bin") == "$program" ]]; then
