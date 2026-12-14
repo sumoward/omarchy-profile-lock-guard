@@ -365,6 +365,26 @@ class CliAndServiceTests(unittest.TestCase):
                     self.assertEqual(rc, 0)
                     self.assertFalse(unit_path.exists())
 
+    def test_scan_notify_spawns_detached_helper_that_survives_exit(self) -> None:
+        chrome = Path(self.env["XDG_CONFIG_HOME"]) / "google-chrome"
+        chrome.mkdir(parents=True)
+        os.symlink("old-host-8888", chrome / "SingletonLock")
+
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd, **_kwargs):
+            spawned.append(list(cmd))
+            return mock.MagicMock()
+
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            with mock.patch.object(plg.subprocess, "Popen", side_effect=fake_popen):
+                rc = plg.main(["scan", "--notify", "--json"])
+                self.assertEqual(rc, 0)
+
+        self.assertEqual(len(spawned), 1)
+        self.assertIn("notify-lock", spawned[0])
+        self.assertIn(str(chrome), spawned[0])
+
     def test_notification_action_unlocks_profile(self) -> None:
         chrome = Path(self.env["XDG_CONFIG_HOME"]) / "google-chrome"
         chrome.mkdir(parents=True)
