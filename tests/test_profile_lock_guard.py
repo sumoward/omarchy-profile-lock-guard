@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -283,6 +284,93 @@ class ScanAndUnlockTests(unittest.TestCase):
         )
         self.assertTrue(forced["ok"])
         self.assertFalse(os.path.lexists(chrome / "SingletonLock"))
+
+    def test_unreadable_mounts_file_fails_safe_and_blocks_unlock(self) -> None:
+        chrome = self._make_profile("google-chrome", "old-laptop-10880")
+        missing_mounts = self.root / "does-not-exist-mounts"
+
+        self.assertTrue(plg.is_path_on_network_fs(chrome, mounts_file=missing_mounts))
+        blocked = plg.unlock_profile(
+            chrome,
+            mode="remove",
+            allow_shared_fs=False,
+            current_host="current-host",
+            xdg_config=self.xdg_config,
+            home=self.home,
+            mounts_file=missing_mounts,
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertTrue(os.path.islink(chrome / "SingletonLock"))
+
+    def test_inaccessible_socket_metadata_is_treated_as_live_and_skipped(self) -> None:
+        chrome = self._make_profile("google-chrome", "old-laptop-10880")
+
+        def fail_stat(path: str, *args, **kwargs):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+
+        with mock.patch.object(plg.os, "stat", side_effect=fail_stat):
+            self.assertTrue(plg.is_singleton_socket_live(chrome))
+            res = plg.unlock_profile(
+                chrome,
+                mode="remove",
+                current_host="current-host",
+                xdg_config=self.xdg_config,
+                home=self.home,
+                mounts_file=self.mounts,
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(os.path.islink(chrome / "SingletonLock"))
+
+    def test_unlock_remove_skips_when_lock_replaced_before_unlink(self) -> None:
+        chrome = self._make_profile("google-chrome", "old-laptop-10880")
+        lock_path = chrome / "SingletonLock"
+        real_inspect = plg.inspect_lock
+
+        def racing_inspect(*args, **kwargs):
+            stale = real_inspect(*args, **kwargs)
+            # Simulate a newly started local browser replacing SingletonLock right after inspection.
+            tmp = chrome / ".new-lock"
+            os.symlink("current-host-4242", tmp)
+            os.replace(tmp, lock_path)
+            return stale
+
+        with mock.patch.object(plg, "inspect_lock", side_effect=racing_inspect):
+            res = plg.unlock_profile(
+                chrome,
+                mode="remove",
+                current_host="current-host",
+                xdg_config=self.xdg_config,
+                home=self.home,
+                mounts_file=self.mounts,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(os.readlink(lock_path), "current-host-4242")
+            self.assertTrue(os.path.islink(chrome / "SingletonSocket"))
+            self.assertTrue(os.path.islink(chrome / "SingletonCookie"))
+
+    def test_unlock_repoint_skips_when_lock_replaced_before_replace(self) -> None:
+        chrome = self._make_profile("google-chrome", "old-laptop-10880")
+        lock_path = chrome / "SingletonLock"
+        real_symlink = plg.os.symlink
+
+        def racing_symlink(src: str, dst: Path | str, *args, **kwargs):
+            real_symlink(src, dst, *args, **kwargs)
+            if ".SingletonLock.repoint." in str(dst):
+                tmp = chrome / ".new-lock-repoint"
+                real_symlink("current-host-5151", tmp)
+                os.replace(tmp, lock_path)
+
+        with mock.patch.object(plg.os, "symlink", side_effect=racing_symlink):
+            res = plg.unlock_profile(
+                chrome,
+                mode="repoint",
+                current_host="current-host",
+                xdg_config=self.xdg_config,
+                home=self.home,
+                mounts_file=self.mounts,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(os.readlink(lock_path), "current-host-5151")
 
 
 class CliAndServiceTests(unittest.TestCase):
