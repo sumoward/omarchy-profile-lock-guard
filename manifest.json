@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "sumoward.profile-lock-guard",
+  "name": "Profile Lock Guard",
+  "version": "1.0.0",
+  "author": "sumoward",
+  "description": "Detect stale Chromium SingletonLock profile locks after hostname changes or VM clones, notify which host holds the lock, and unlock with one click.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "ProfileLockGuard.qml" },
+  "barWidget": {
+    "displayName": "Profile Lock Guard",
+    "category": "Utility",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
