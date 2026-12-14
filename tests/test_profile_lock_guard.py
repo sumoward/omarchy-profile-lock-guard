@@ -145,17 +145,33 @@ class ScanAndUnlockTests(unittest.TestCase):
         inst = rt / ".flatpak" / "12345"
         inst.mkdir(parents=True)
         (inst / "info").write_text("[Application]\nname=com.google.Chrome\n", encoding="utf-8")
+        (inst / "bwrapinfo.json").write_text(json.dumps({"child-pid": os.getpid()}), encoding="utf-8")
 
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(rt)}, clear=False):
-            stale = plg.scan_profiles(
-                xdg_config=self.xdg_config,
-                home=self.home,
-                include_flatpak=True,
-                current_host="current-host",
-                mounts_file=self.mounts,
-            )
+            with mock.patch.object(plg.shutil, "which", return_value=None):
+                stale = plg.scan_profiles(
+                    xdg_config=self.xdg_config,
+                    home=self.home,
+                    include_flatpak=True,
+                    current_host="current-host",
+                    mounts_file=self.mounts,
+                )
         self.assertEqual(stale, [])
         self.assertTrue(os.path.islink(flatpak / "SingletonLock"))
+
+        # Leftover instance metadata with a dead child-pid must NOT hide a stale lock.
+        (inst / "bwrapinfo.json").write_text(json.dumps({"child-pid": 2147483647}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(rt)}, clear=False):
+            with mock.patch.object(plg.shutil, "which", return_value=None):
+                stale_after = plg.scan_profiles(
+                    xdg_config=self.xdg_config,
+                    home=self.home,
+                    include_flatpak=True,
+                    current_host="current-host",
+                    mounts_file=self.mounts,
+                )
+        self.assertEqual(len(stale_after), 1)
+        self.assertEqual(stale_after[0].profile_dir, str(flatpak))
 
     def test_ignores_live_unix_socket(self) -> None:
         chrome = self._make_profile(

@@ -413,6 +413,23 @@ def get_flatpak_app_id(profile_dir: Path, home: Path) -> str | None:
 
 def is_flatpak_app_running(app_id: str, runtime_dir: Path | None = None) -> bool:
     """Return True if a Flatpak application instance is currently running."""
+    flatpak_bin = shutil.which("flatpak")
+    if flatpak_bin:
+        try:
+            res = subprocess.run(
+                [flatpak_bin, "ps", "--columns=application"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+                timeout=3,
+            )
+            if res.returncode == 0:
+                return app_id in {line.strip() for line in res.stdout.splitlines() if line.strip()}
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return True
+
     rt = runtime_dir
     if rt is None:
         raw_rt = os.environ.get("XDG_RUNTIME_DIR")
@@ -430,31 +447,29 @@ def is_flatpak_app_running(app_id: str, runtime_dir: Path | None = None) -> bool
             for entry in entries:
                 if not entry.is_dir(follow_symlinks=False):
                     continue
-                info_file = Path(entry.path) / "info"
+                inst_dir = Path(entry.path)
+                info_file = inst_dir / "info"
                 try:
-                    for line in info_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if line.strip() == f"name={app_id}":
-                            return True
+                    lines = info_file.read_text(encoding="utf-8", errors="ignore").splitlines()
                 except OSError:
                     continue
-
-    flatpak_bin = shutil.which("flatpak")
-    if flatpak_bin:
-        try:
-            res = subprocess.run(
-                [flatpak_bin, "ps", "--columns=application"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                check=False,
-                timeout=3,
-            )
-            if res.returncode != 0:
-                return True
-            if app_id in {line.strip() for line in res.stdout.splitlines() if line.strip()}:
-                return True
-        except (OSError, subprocess.SubprocessError):
-            return True
+                if not any(line.strip() == f"name={app_id}" for line in lines):
+                    continue
+                bwrap_file = inst_dir / "bwrapinfo.json"
+                try:
+                    bwrap_data = json.loads(bwrap_file.read_text(encoding="utf-8"))
+                    child_pid = int(bwrap_data["child-pid"])
+                except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                    continue
+                if child_pid <= 0:
+                    continue
+                try:
+                    os.kill(child_pid, 0)
+                    return True
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    return True
 
     return False
 
