@@ -146,10 +146,10 @@ BarWidget {
 
     Rectangle {
       anchors.fill: parent
-      radius: Commons.Theme.radiusMedium || 10
+      radius: Commons.Style.cornerRadius || 10
       color: Commons.Color.background
       border.width: 1
-      border.color: Commons.Color.border
+      border.color: Commons.Style.normalBorderColor
 
       ColumnLayout {
         id: panelContent
@@ -164,7 +164,7 @@ BarWidget {
           Text {
             text: "Profile Lock Guard"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 13
             font.bold: true
             Layout.fillWidth: true
@@ -172,7 +172,7 @@ BarWidget {
 
           Rectangle {
             radius: 6
-            color: (root.isAlert || root.isActive) ? Commons.Color.accent : Commons.Color.surface
+            color: (root.isAlert || root.isActive) ? Commons.Color.accent : Commons.Color.popups.background
             implicitWidth: badgeText.implicitWidth + 14
             implicitHeight: 22
 
@@ -181,7 +181,7 @@ BarWidget {
               anchors.centerIn: parent
               text: root.state ? root.state.label : "Stopped"
               color: (root.isAlert || root.isActive) ? Commons.Color.background : Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -191,7 +191,7 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           height: 1
-          color: Commons.Color.border
+          color: Commons.Style.normalBorderColor
           opacity: 0.6
         }
 
@@ -207,9 +207,9 @@ BarWidget {
               required property var modelData
               Layout.fillWidth: true
               radius: 6
-              color: Commons.Color.surface
+              color: Commons.Color.popups.background
               border.width: 1
-              border.color: Commons.Color.border
+              border.color: Commons.Style.normalBorderColor
               implicitHeight: lockRow.implicitHeight + 14
 
               RowLayout {
@@ -225,7 +225,7 @@ BarWidget {
                   Text {
                     text: modelData.app_name || "Browser profile"
                     color: Commons.Color.foreground
-                    font.family: Commons.Theme.fontFamily
+                    font.family: Commons.Style.fontFamily
                     font.pixelSize: 12
                     font.bold: true
                     elide: Text.ElideRight
@@ -235,7 +235,7 @@ BarWidget {
                   Text {
                     text: "Locked by " + modelData.lock_host + " (PID " + modelData.lock_pid + ")" + (modelData.shared_fs ? " · Network FS" : "")
                     color: Commons.Color.muted
-                    font.family: Commons.Theme.fontFamily
+                    font.family: Commons.Style.fontFamily
                     font.pixelSize: 10
                     elide: Text.ElideMiddle
                     Layout.fillWidth: true
@@ -245,10 +245,10 @@ BarWidget {
                 Rectangle {
                   radius: 5
                   color: modelData.shared_fs
-                    ? Commons.Color.surface
+                    ? Commons.Color.popups.background
                     : (unlockOneArea.containsMouse ? Commons.Color.accent : Commons.Color.background)
                   border.width: 1
-                  border.color: Commons.Color.border
+                  border.color: Commons.Style.normalBorderColor
                   implicitWidth: unlockOneText.implicitWidth + 14
                   implicitHeight: 24
 
@@ -259,7 +259,7 @@ BarWidget {
                     color: modelData.shared_fs
                       ? Commons.Color.muted
                       : (unlockOneArea.containsMouse ? Commons.Color.background : Commons.Color.foreground)
-                    font.family: Commons.Theme.fontFamily
+                    font.family: Commons.Style.fontFamily
                     font.pixelSize: 11
                     font.bold: !modelData.shared_fs
                   }
@@ -280,7 +280,7 @@ BarWidget {
           Rectangle {
             Layout.fillWidth: true
             radius: 6
-            color: unlockAllArea.containsMouse ? Commons.Color.accent : Commons.Color.surface
+            color: unlockAllArea.containsMouse ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
             border.color: Commons.Color.accent
             implicitHeight: 28
@@ -289,7 +289,7 @@ BarWidget {
               anchors.centerIn: parent
               text: "Unlock All Local Stale Locks"
               color: unlockAllArea.containsMouse ? Commons.Color.background : Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -311,7 +311,7 @@ BarWidget {
             ? ("All browser profiles clean on " + root.currentHost + ".")
             : "All browser profiles clean."
           color: Commons.Color.muted
-          font.family: Commons.Theme.fontFamily
+          font.family: Commons.Style.fontFamily
           font.pixelSize: 11
           wrapMode: Text.WordWrap
         }
@@ -319,7 +319,7 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           height: 1
-          color: Commons.Color.border
+          color: Commons.Style.normalBorderColor
           opacity: 0.6
         }
 
@@ -330,16 +330,16 @@ BarWidget {
           Text {
             text: "Watcher"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: scanArea.containsMouse ? Commons.Color.accent : Commons.Color.surface
+            color: scanArea.containsMouse ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
             implicitWidth: scanLabel.implicitWidth + 16
             implicitHeight: 26
 
@@ -348,7 +348,7 @@ BarWidget {
               anchors.centerIn: parent
               text: "Scan"
               color: scanArea.containsMouse ? Commons.Color.background : Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -364,9 +364,9 @@ BarWidget {
 
           Rectangle {
             radius: 6
-            color: toggleArea.containsMouse ? Commons.Color.accent : Commons.Color.surface
+            color: toggleArea.containsMouse ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
             implicitWidth: toggleLabel.implicitWidth + 18
             implicitHeight: 26
 
@@ -375,7 +375,7 @@ BarWidget {
               anchors.centerIn: parent
               text: root.isRunning ? "Stop" : "Start"
               color: toggleArea.containsMouse ? Commons.Color.background : Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -397,16 +397,16 @@ BarWidget {
           Text {
             text: "Desktop notifications"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: root.notifyEnabled ? Commons.Color.accent : Commons.Color.surface
+            color: root.notifyEnabled ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
-            border.color: root.notifyEnabled ? Commons.Color.accent : Commons.Color.border
+            border.color: root.notifyEnabled ? Commons.Color.accent : Commons.Style.normalBorderColor
             implicitWidth: notifyLabel.implicitWidth + 18
             implicitHeight: 26
 
@@ -415,7 +415,7 @@ BarWidget {
               anchors.centerIn: parent
               text: root.notifyEnabled ? "On" : "Off"
               color: root.notifyEnabled ? Commons.Color.background : Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -435,16 +435,16 @@ BarWidget {
           Text {
             text: "Include Flatpak profiles"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: root.includeFlatpak ? Commons.Color.accent : Commons.Color.surface
+            color: root.includeFlatpak ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
-            border.color: root.includeFlatpak ? Commons.Color.accent : Commons.Color.border
+            border.color: root.includeFlatpak ? Commons.Color.accent : Commons.Style.normalBorderColor
             implicitWidth: flatpakLabel.implicitWidth + 18
             implicitHeight: 26
 
@@ -453,7 +453,7 @@ BarWidget {
               anchors.centerIn: parent
               text: root.includeFlatpak ? "On" : "Off"
               color: root.includeFlatpak ? Commons.Color.background : Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -473,16 +473,16 @@ BarWidget {
           Text {
             text: "Auto-unlock local locks"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: root.autoUnlock ? Commons.Color.accent : Commons.Color.surface
+            color: root.autoUnlock ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
-            border.color: root.autoUnlock ? Commons.Color.accent : Commons.Color.border
+            border.color: root.autoUnlock ? Commons.Color.accent : Commons.Style.normalBorderColor
             implicitWidth: autoLabel.implicitWidth + 18
             implicitHeight: 26
 
@@ -491,7 +491,7 @@ BarWidget {
               anchors.centerIn: parent
               text: root.autoUnlock ? "On" : "Off"
               color: root.autoUnlock ? Commons.Color.background : Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -511,7 +511,7 @@ BarWidget {
           Text {
             text: "Profiles unlocked"
             color: Commons.Color.muted
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
@@ -519,7 +519,7 @@ BarWidget {
           Text {
             text: String(root.unlockedCount)
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             font.bold: true
           }
@@ -528,7 +528,7 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           height: 1
-          color: Commons.Color.border
+          color: Commons.Style.normalBorderColor
           opacity: 0.6
         }
 
@@ -542,16 +542,16 @@ BarWidget {
             Text {
               text: "Systemd user service"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               Layout.fillWidth: true
             }
 
             Rectangle {
               radius: 5
-              color: serviceArea.containsMouse ? Commons.Color.accent : Commons.Color.surface
+              color: serviceArea.containsMouse ? Commons.Color.accent : Commons.Color.popups.background
               border.width: 1
-              border.color: Commons.Color.border
+              border.color: Commons.Style.normalBorderColor
               implicitWidth: serviceBtnText.implicitWidth + 14
               implicitHeight: 22
 
@@ -560,7 +560,7 @@ BarWidget {
                 anchors.centerIn: parent
                 text: root.serviceInstalled ? "Reinstall" : "Install"
                 color: serviceArea.containsMouse ? Commons.Color.background : Commons.Color.foreground
-                font.family: Commons.Theme.fontFamily
+                font.family: Commons.Style.fontFamily
                 font.pixelSize: 10
                 font.bold: true
               }
@@ -578,9 +578,9 @@ BarWidget {
           Rectangle {
             Layout.fillWidth: true
             radius: 6
-            color: Commons.Color.surface
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
             implicitHeight: cmdText.implicitHeight + 12
 
             Text {
@@ -589,7 +589,7 @@ BarWidget {
               anchors.margins: 6
               text: root.serviceCommand + " --enable"
               color: Commons.Color.muted
-              font.family: Commons.Theme.monoFontFamily || "monospace"
+              font.family: Commons.Style.fontFamily || "monospace"
               font.pixelSize: 10
               elide: Text.ElideMiddle
             }
