@@ -955,6 +955,7 @@ def _wait_pid_exit(pid: int, timeout: float = 5.0) -> bool:
 
 
 def build_service_unit(program_path: Path) -> str:
+    escaped = str(program_path).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     return (
         f"{SERVICE_MARKER}\n"
         "[Unit]\n"
@@ -964,7 +965,7 @@ def build_service_unit(program_path: Path) -> str:
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={program_path} watch\n"
+        f'ExecStart="{escaped}" watch\n'
         "Restart=on-failure\n"
         "RestartSec=5\n"
         "\n"

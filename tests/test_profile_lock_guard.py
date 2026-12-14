@@ -326,6 +326,10 @@ class CliAndServiceTests(unittest.TestCase):
         st2 = self._run_cli("status", "--json")
         self.assertEqual(json.loads(st2.stdout)["unlock_mode"], "repoint")
 
+    def test_build_service_unit_quotes_spaced_paths(self) -> None:
+        unit = plg.build_service_unit(Path("/home/my user/bin/omarchy-profile-lock-guard"))
+        self.assertIn('ExecStart="/home/my user/bin/omarchy-profile-lock-guard" watch', unit)
+
     def test_install_and_uninstall_service_respects_ownership_and_failed_stop(self) -> None:
         with mock.patch.dict(os.environ, self.env, clear=False):
             unit_path = plg.get_service_path()
