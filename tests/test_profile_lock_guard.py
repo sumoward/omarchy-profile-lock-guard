@@ -330,6 +330,29 @@ class CliAndServiceTests(unittest.TestCase):
         unit = plg.build_service_unit(Path("/home/my user/bin/omarchy-profile-lock-guard"))
         self.assertIn('ExecStart="/home/my user/bin/omarchy-profile-lock-guard" watch', unit)
 
+    def test_install_service_enable_stops_standalone_daemon_first(self) -> None:
+        events: list[str] = []
+
+        def fake_stop() -> None:
+            events.append("stop-standalone")
+
+        def fake_run(cmd, **_kwargs):
+            events.append(" ".join(cmd))
+            if "is-active" in cmd:
+                return subprocess.CompletedProcess(cmd, 3)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            with mock.patch.object(plg.shutil, "which", return_value="/usr/bin/systemctl"):
+                with mock.patch.object(plg, "_stop_standalone_daemon", side_effect=fake_stop):
+                    with mock.patch.object(plg.subprocess, "run", side_effect=fake_run):
+                        rc = plg.main(["install-service", "--enable"])
+                        self.assertEqual(rc, 0)
+
+        self.assertIn("stop-standalone", events)
+        enable_idx = next(i for i, e in enumerate(events) if "enable --now" in e)
+        self.assertLess(events.index("stop-standalone"), enable_idx)
+
     def test_install_and_uninstall_service_respects_ownership_and_failed_stop(self) -> None:
         with mock.patch.dict(os.environ, self.env, clear=False):
             unit_path = plg.get_service_path()

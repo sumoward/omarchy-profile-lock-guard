@@ -1258,27 +1258,31 @@ def cmd_start(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_stop(_args: argparse.Namespace) -> int:
-    if is_service_active() and shutil.which("systemctl"):
-        res = subprocess.run(["systemctl", "--user", "stop", SERVICE_NAME], check=False)
-        if res.returncode != 0:
-            return res.returncode
-
+def _stop_standalone_daemon() -> None:
     pid = read_running_daemon_pid()
     if pid is None:
         clear_daemon_pid()
-        return 0
+        return
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
         clear_daemon_pid()
-        return 0
+        return
 
     if not _wait_pid_exit(pid, timeout=5.0):
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
         _wait_pid_exit(pid, timeout=2.0)
     clear_daemon_pid()
+
+
+def cmd_stop(_args: argparse.Namespace) -> int:
+    if is_service_active() and shutil.which("systemctl"):
+        res = subprocess.run(["systemctl", "--user", "stop", SERVICE_NAME], check=False)
+        if res.returncode != 0:
+            return res.returncode
+
+    _stop_standalone_daemon()
     return 0
 
 
@@ -1355,6 +1359,8 @@ def cmd_install_service(args: argparse.Namespace) -> int:
         if reload_res.returncode != 0:
             return reload_res.returncode
         if args.enable:
+            if not is_service_active():
+                _stop_standalone_daemon()
             en_res = subprocess.run(["systemctl", "--user", "enable", "--now", SERVICE_NAME], check=False)
             return en_res.returncode
     return 0
