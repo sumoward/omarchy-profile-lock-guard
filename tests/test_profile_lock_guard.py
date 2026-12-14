@@ -53,13 +53,17 @@ class NetworkFsDetectionTests(unittest.TestCase):
             nfs_dir.mkdir(parents=True)
 
             resolved_tmp = Path(tmp).resolve()
+            gluster_dir = Path(tmp) / "gluster_home" / "chrome"
+            gluster_dir.mkdir(parents=True)
             mounts.write_text(
                 f"/dev/sda1 / ext4 rw 0 0\n"
-                f"nas:/export/home {resolved_tmp}/nfs_home nfs4 rw 0 0\n",
+                f"nas:/export/home {resolved_tmp}/nfs_home nfs4 rw 0 0\n"
+                f"vol1:/home {resolved_tmp}/gluster_home fuse.glusterfs rw 0 0\n",
                 encoding="utf-8",
             )
             self.assertFalse(plg.is_path_on_network_fs(local_dir, mounts_file=mounts))
             self.assertTrue(plg.is_path_on_network_fs(nfs_dir, mounts_file=mounts))
+            self.assertTrue(plg.is_path_on_network_fs(gluster_dir, mounts_file=mounts))
 
 
 class ScanAndUnlockTests(unittest.TestCase):

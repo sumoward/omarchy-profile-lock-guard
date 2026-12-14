@@ -41,7 +41,11 @@ NETWORK_FS_TYPES = frozenset({
     "9p",
     "afs",
     "ceph",
+    "fuse.ceph",
     "glusterfs",
+    "fuse.glusterfs",
+    "fuse.rclone",
+    "fuse.gvfsd-fuse",
 })
 
 KNOWN_APP_NAMES = {
