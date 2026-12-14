@@ -221,7 +221,7 @@ class ScanAndUnlockTests(unittest.TestCase):
         self.assertTrue(keep_file.exists())
 
     def test_unlock_repoint_mode_updates_symlink_atomically(self) -> None:
-        chrome = self._make_profile("google-chrome", "old-laptop-10880")
+        chrome = self._make_profile("google-chrome", f"old-laptop-{os.getpid()}")
         res = plg.unlock_profile(
             chrome,
             mode="repoint",
@@ -231,8 +231,8 @@ class ScanAndUnlockTests(unittest.TestCase):
             mounts_file=self.mounts,
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(res["new_target"], "new-box-10880")
-        self.assertEqual(os.readlink(chrome / "SingletonLock"), "new-box-10880")
+        self.assertEqual(res["new_target"], "new-box-2147483647")
+        self.assertEqual(os.readlink(chrome / "SingletonLock"), "new-box-2147483647")
 
     def test_unlock_blocks_network_fs_unless_forced(self) -> None:
         chrome = self._make_profile("google-chrome", "old-laptop-10880")

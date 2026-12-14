@@ -615,8 +615,9 @@ def unlock_profile(
             "removed": removed,
         }
 
-    # mode == "repoint"
-    new_target = f"{stale.current_host}-{stale.lock_pid}"
+    # mode == "repoint": never reuse a foreign PID that might collide with a live local process.
+    # 2147483647 (INT32_MAX) exceeds Linux PID_MAX_LIMIT (4194304), so kill(pid, 0) always returns ESRCH.
+    new_target = f"{stale.current_host}-2147483647"
     tmp_link = profile_dir / f".SingletonLock.repoint.{os.getpid()}.{time.monotonic_ns()}"
     try:
         os.symlink(new_target, tmp_link)
