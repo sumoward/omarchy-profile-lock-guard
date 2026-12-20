@@ -43,6 +43,20 @@ if [[ ! -L $bin ]]; then
   ln -s -- "$program" "$bin"
 fi
 
+if command -v systemctl >/dev/null && systemctl --user is-active --quiet omarchy-profile-lock-guard.service 2>/dev/null; then
+  systemctl --user restart omarchy-profile-lock-guard.service || true
+elif [[ -f $state/daemon.pid ]]; then
+  daemon_pid=$(cat -- "$state/daemon.pid" 2>/dev/null || true)
+  if [[ $daemon_pid =~ ^[0-9]+$ ]] && kill -0 -- "$daemon_pid" 2>/dev/null; then
+    cmdline=$(tr '\0' ' ' <"/proc/$daemon_pid/cmdline" 2>/dev/null || true)
+    if [[ $cmdline == *"--interval"* ]]; then
+      printf 'Note: foreground watcher (PID %s) is still running with custom flags; restart it to use the updated binary.\n' "$daemon_pid" >&2
+    elif "$program" stop >/dev/null 2>&1; then
+      "$program" start >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
 if [[ $mode == native ]]; then
   if [[ -e $config/omarchy/plugins/$plugin ]]; then
     omarchy plugin enable "$plugin"

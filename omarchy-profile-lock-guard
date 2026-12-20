@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -77,10 +78,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "scan_interval_seconds": 15,
     "notify": True,
     "include_flatpak": True,
-    "unlock_mode": "remove",
+    "unlock_mode": "report",
     "auto_unlock": False,
     "extra_dirs": [],
 }
+
+
+def build_manual_unlock_command(profile_dir: Path, singleton_files: Sequence[str]) -> str:
+    """Return a shell-quoted manual cleanup command for the user to run after closing the browser."""
+    files = list(singleton_files) if singleton_files else ["SingletonLock"]
+    targets = " ".join(shlex.quote(str(profile_dir / name)) for name in files)
+    return f"rm -f -- {targets}"
 
 
 @dataclass(frozen=True)
@@ -95,7 +103,13 @@ class StaleLock:
     singleton_files: list[str]
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["manual_command"] = (
+            None
+            if self.shared_fs
+            else build_manual_unlock_command(Path(self.profile_dir), self.singleton_files)
+        )
+        return data
 
 
 def get_xdg_config_home() -> Path:
@@ -191,10 +205,10 @@ def load_config() -> dict[str, Any]:
         cfg["notify"] = raw["notify"]
     if isinstance(raw.get("include_flatpak"), bool):
         cfg["include_flatpak"] = raw["include_flatpak"]
-    if raw.get("unlock_mode") in ("remove", "repoint"):
-        cfg["unlock_mode"] = raw["unlock_mode"]
-    if isinstance(raw.get("auto_unlock"), bool):
-        cfg["auto_unlock"] = raw["auto_unlock"]
+    # Report-only: exclusive access with Chromium's ProcessSingleton cannot be
+    # established externally, so automatic/destructive unlock modes are disabled.
+    cfg["unlock_mode"] = "report"
+    cfg["auto_unlock"] = False
     extra = raw.get("extra_dirs")
     if isinstance(extra, list):
         cfg["extra_dirs"] = [str(item) for item in extra if isinstance(item, str) and item.strip()]
@@ -579,7 +593,7 @@ def _snapshot_singleton_link(path: Path) -> tuple[int, int, int, str] | None:
 def unlock_profile(
     profile_dir: Path,
     *,
-    mode: str = "remove",
+    mode: str = "report",
     allow_shared_fs: bool = False,
     dry_run: bool = False,
     current_host: str | None = None,
@@ -587,17 +601,21 @@ def unlock_profile(
     home: Path | None = None,
     mounts_file: Path = Path("/proc/mounts"),
 ) -> dict[str, Any]:
-    """Safely unlock a single stale foreign-host profile directory."""
-    if mode not in ("remove", "repoint"):
+    """Inspect a stale foreign-host profile and return a report-only manual cleanup plan.
+
+    Exclusive access with Chromium's ProcessSingleton cannot be established from an
+    external process, so this function never unlinks or replaces Singleton* entries.
+    """
+    if mode not in ("report", "remove", "repoint"):
         return {
             "ok": False,
+            "report_only": True,
             "profile_dir": str(profile_dir),
             "reason": f"Unsupported unlock mode: {mode}",
         }
 
     lock_path = profile_dir / "SingletonLock"
-    initial_snapshots = {name: _snapshot_singleton_link(profile_dir / name) for name in SINGLETON_FILES}
-    lock_snapshot = initial_snapshots["SingletonLock"]
+    lock_snapshot = _snapshot_singleton_link(lock_path)
 
     stale = inspect_lock(
         lock_path,
@@ -606,9 +624,16 @@ def unlock_profile(
         home=home,
         mounts_file=mounts_file,
     )
-    if stale is None or lock_snapshot is None or lock_snapshot[3] != stale.lock_target:
+    if (
+        stale is None
+        or lock_snapshot is None
+        or lock_snapshot[3] != stale.lock_target
+        or _snapshot_singleton_link(lock_path) != lock_snapshot
+        or is_singleton_socket_live(profile_dir)
+    ):
         return {
             "ok": False,
+            "report_only": True,
             "profile_dir": str(profile_dir),
             "reason": "No stale foreign-host SingletonLock found (missing, local host, live socket, or changed during inspection).",
         }
@@ -616,107 +641,28 @@ def unlock_profile(
     if stale.shared_fs and not allow_shared_fs:
         return {
             "ok": False,
+            "report_only": True,
             "profile_dir": str(profile_dir),
             "app_name": stale.app_name,
-            "reason": "Profile is on a network filesystem (or mount table could not be verified); pass --allow-shared-fs to override.",
-        }
-
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "mode": mode,
-            "profile_dir": str(profile_dir),
-            "app_name": stale.app_name,
-            "lock_host": stale.lock_host,
-            "lock_pid": stale.lock_pid,
-            "affected_files": stale.singleton_files if mode == "remove" else ["SingletonLock"],
-        }
-
-    def _lock_still_unchanged() -> bool:
-        if _snapshot_singleton_link(lock_path) != lock_snapshot:
-            return False
-        if is_singleton_socket_live(profile_dir):
-            return False
-        return True
-
-    if mode == "remove":
-        # Remove companion symlinks first while the stale SingletonLock still
-        # blocks a newly starting Chromium instance from acquiring the profile,
-        # then remove SingletonLock last after re-verifying its snapshot.
-        removal_order = ("SingletonSocket", "SingletonCookie", "SingletonLock")
-        removed: list[str] = []
-        for name in removal_order:
-            expected_snap = initial_snapshots.get(name)
-            if expected_snap is None:
-                continue
-            candidate = profile_dir / name
-            if not _lock_still_unchanged() or _snapshot_singleton_link(candidate) != expected_snap:
-                return {
-                    "ok": False,
-                    "profile_dir": str(profile_dir),
-                    "app_name": stale.app_name,
-                    "reason": f"{name} or SingletonLock changed before cleanup; skipped to avoid disrupting an active browser.",
-                    "removed": removed,
-                }
-            try:
-                os.unlink(candidate)
-                removed.append(name)
-            except OSError as exc:
-                return {
-                    "ok": False,
-                    "profile_dir": str(profile_dir),
-                    "app_name": stale.app_name,
-                    "reason": f"Failed to remove {name}: {exc}",
-                    "removed": removed,
-                }
-        return {
-            "ok": True,
-            "dry_run": False,
-            "mode": "remove",
-            "profile_dir": str(profile_dir),
-            "app_name": stale.app_name,
-            "lock_host": stale.lock_host,
-            "lock_pid": stale.lock_pid,
-            "removed": removed,
-        }
-
-    # mode == "repoint": never reuse a foreign PID that might collide with a live local process.
-    # 2147483647 (INT32_MAX) exceeds Linux PID_MAX_LIMIT (4194304), so kill(pid, 0) always returns ESRCH.
-    new_target = f"{stale.current_host}-2147483647"
-    tmp_link = profile_dir / f".SingletonLock.repoint.{os.getpid()}.{time.monotonic_ns()}"
-    try:
-        os.symlink(new_target, tmp_link)
-        if not _lock_still_unchanged():
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_link)
-            return {
-                "ok": False,
-                "profile_dir": str(profile_dir),
-                "app_name": stale.app_name,
-                "reason": "SingletonLock changed before repoint; skipped to avoid disrupting an active browser.",
-            }
-        os.replace(tmp_link, lock_path)
-    except OSError as exc:
-        with contextlib.suppress(OSError):
-            if os.path.islink(tmp_link):
-                os.unlink(tmp_link)
-        return {
-            "ok": False,
-            "profile_dir": str(profile_dir),
-            "app_name": stale.app_name,
-            "reason": f"Failed to repoint SingletonLock: {exc}",
+            "reason": "Profile is on a network filesystem (or mount table could not be verified); pass --allow-shared-fs to inspect manual cleanup steps.",
         }
 
     return {
         "ok": True,
-        "dry_run": False,
-        "mode": "repoint",
+        "report_only": True,
+        "dry_run": True,
+        "mode": "report",
         "profile_dir": str(profile_dir),
         "app_name": stale.app_name,
         "lock_host": stale.lock_host,
         "lock_pid": stale.lock_pid,
-        "new_target": new_target,
+        "affected_files": list(stale.singleton_files),
+        "manual_command": build_manual_unlock_command(profile_dir, stale.singleton_files),
+        "reason": (
+            "Report-only: exclusive access with Chromium's ProcessSingleton cannot be established "
+            "externally. Ensure the browser is closed, then run the manual command or use "
+            "Chromium's 'Unlock Profile and Relaunch' dialog."
+        ),
     }
 
 
@@ -792,54 +738,25 @@ def send_info_notification(title: str, body: str) -> bool:
 
 def _handle_notification_action(
     lock: StaleLock,
-    mode: str,
+    mode: str = "report",
     on_unlocked: Any | None = None,
 ) -> None:
-    """Send an interactive notification with an Unlock action and handle the user's click."""
+    """Send a read-only desktop notification reporting a stale foreign-host SingletonLock."""
+    _ = (mode, on_unlocked)
     title = f"Browser profile locked by {lock.lock_host}"
-    body = (
-        f"{lock.app_name} cannot start because its SingletonLock names "
-        f'"{lock.lock_host}" (PID {lock.lock_pid}) instead of "{lock.current_host}".'
-    )
     if lock.shared_fs:
-        body += " Warning: profile is on a network filesystem."
-
-    notify_send = shutil.which("notify-send")
-    if notify_send and not lock.shared_fs:
-        try:
-            proc = subprocess.run(
-                [
-                    notify_send,
-                    "--app-name=Profile Lock Guard",
-                    "--urgency=critical",
-                    "--icon=dialog-warning",
-                    "--action=unlock=Unlock profile",
-                    title,
-                    body,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=300,
-            )
-            if proc.returncode == 0 and proc.stdout.strip() == "unlock":
-                res = unlock_profile(Path(lock.profile_dir), mode=mode)
-                if res.get("ok"):
-                    reset_failed_prewarm_service()
-                    send_info_notification(
-                        f"Unlocked {lock.app_name}",
-                        f'Cleared stale profile lock from "{lock.lock_host}". You can launch {lock.app_name} now.',
-                    )
-                    if callable(on_unlocked):
-                        on_unlocked(lock)
-                else:
-                    send_info_notification(
-                        f"Could not unlock {lock.app_name}",
-                        str(res.get("reason", "Unknown error")),
-                    )
-            return
-        except (OSError, subprocess.SubprocessError):
-            pass
+        body = (
+            f"{lock.app_name} is on a network filesystem and has a SingletonLock from "
+            f'"{lock.lock_host}" (PID {lock.lock_pid}). Verify the browser is closed on '
+            f'"{lock.lock_host}" before removing the lock (use CLI --allow-shared-fs for manual steps).'
+        )
+    else:
+        body = (
+            f"{lock.app_name} has a stale SingletonLock from "
+            f'"{lock.lock_host}" (PID {lock.lock_pid}) instead of "{lock.current_host}". '
+            "Close the browser and run: "
+            f"{build_manual_unlock_command(Path(lock.profile_dir), lock.singleton_files)}"
+        )
 
     if shutil.which("omarchy-notification-send"):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -850,6 +767,7 @@ def _handle_notification_action(
             )
             return
 
+    notify_send = shutil.which("notify-send")
     if notify_send:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
@@ -1118,29 +1036,18 @@ def cmd_unlock(args: argparse.Namespace) -> int:
         print("Specify a profile directory or pass --all.", file=sys.stderr)
         return 2
 
-    unlocked_now = sum(1 for r in results if r.get("ok") and not r.get("dry_run"))
-    if unlocked_now > 0:
-        reset_failed_prewarm_service()
-        stale_after = scan_profiles(
-            include_flatpak=cfg["include_flatpak"],
-            extra_dirs=cfg["extra_dirs"],
-        )
-        prev = load_state()
-        save_state({
-            "last_scan": int(time.time()),
-            "stale_locks": [item.to_dict() for item in stale_after],
-            "unlocked_count": int(prev.get("unlocked_count", 0)) + unlocked_now,
-        })
-
     if args.json:
-        print(json.dumps({"results": results, "unlocked": unlocked_now}, indent=2))
+        print(json.dumps({"results": results, "unlocked": 0, "report_only": True}, indent=2))
     else:
         if not results:
-            print("No stale foreign-host profile locks to unlock.")
+            print("No stale foreign-host profile locks detected.")
         for res in results:
             if res.get("ok"):
-                prefix = "[dry-run] Would unlock" if res.get("dry_run") else "Unlocked"
-                print(f"{prefix} {res.get('app_name', res['profile_dir'])} ({res['mode']})")
+                print(
+                    f"[report-only] {res.get('app_name', res['profile_dir'])} "
+                    f"(locked by {res['lock_host']} PID {res['lock_pid']}): "
+                    f"{res['manual_command']}"
+                )
             else:
                 print(f"Skipped {res['profile_dir']}: {res.get('reason')}", file=sys.stderr)
 
@@ -1167,20 +1074,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
     notified: set[tuple[str, str]] = set()
     prewarm_was_failed = False
 
-    def _on_unlocked_callback(lock: StaleLock) -> None:
-        cfg_now = load_config()
-        stale_now = scan_profiles(
-            include_flatpak=cfg_now["include_flatpak"],
-            extra_dirs=cfg_now["extra_dirs"],
-        )
-        prev = load_state()
-        save_state({
-            "last_scan": int(time.time()),
-            "stale_locks": [item.to_dict() for item in stale_now],
-            "unlocked_count": int(prev.get("unlocked_count", 0)) + 1,
-        })
-        notified.discard((lock.profile_dir, lock.lock_target))
-
     try:
         while not stop_event.is_set():
             cfg = load_config()
@@ -1197,23 +1090,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 extra_dirs=cfg["extra_dirs"],
             )
 
-            unlocked_this_pass = 0
-            remaining: list[StaleLock] = []
-            for item in stale:
-                if cfg["auto_unlock"] and not item.shared_fs:
-                    res = unlock_profile(Path(item.profile_dir), mode=cfg["unlock_mode"])
-                    if res.get("ok"):
-                        unlocked_this_pass += 1
-                        if cfg["notify"]:
-                            send_info_notification(
-                                f"Auto-unlocked {item.app_name}",
-                                f'Cleared stale SingletonLock from "{item.lock_host}".',
-                            )
-                        continue
-                remaining.append(item)
-
-            if unlocked_this_pass > 0:
-                reset_failed_prewarm_service()
+            # Report-only: never unlink or overwrite Singleton* files in the background.
+            remaining: list[StaleLock] = list(stale)
 
             active_keys = {(item.profile_dir, item.lock_target) for item in remaining}
             notified.intersection_update(active_keys)
@@ -1225,10 +1103,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         notified.add(key)
                         dispatch_notification(
                             item,
-                            mode=cfg["unlock_mode"],
+                            mode="report",
                             blocking=False,
                             detached=bool(args.once),
-                            on_unlocked=_on_unlocked_callback,
+                            on_unlocked=None,
                         )
 
             prev = load_state()
@@ -1236,7 +1114,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 "last_scan": int(time.time()),
                 "stale_locks": [item.to_dict() for item in remaining],
                 "current_host": socket.gethostname(),
-                "unlocked_count": int(prev.get("unlocked_count", 0)) + unlocked_this_pass,
+                "unlocked_count": int(prev.get("unlocked_count", 0)),
                 "prewarm_failed": prewarm_failed,
             })
 
@@ -1267,7 +1145,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         hosts = sorted({item.lock_host for item in stale})
         tooltip = (
             f"Profile Lock Guard: {stale_count} stale browser profile lock(s) "
-            f"from {', '.join(hosts)}. Click to unlock."
+            f"from {', '.join(hosts)}. Click to view report."
         )
     elif running:
         mode = "active"
@@ -1368,7 +1246,7 @@ def cmd_set_config(args: argparse.Namespace) -> int:
     key = args.key
     val = args.value
 
-    if key in ("notify", "include_flatpak", "auto_unlock"):
+    if key in ("notify", "include_flatpak"):
         if val == "toggle":
             cfg[key] = not bool(cfg[key])
         elif val.lower() in ("true", "1", "on", "yes"):
@@ -1378,11 +1256,18 @@ def cmd_set_config(args: argparse.Namespace) -> int:
         else:
             print(f"Invalid boolean value for {key}: {val}", file=sys.stderr)
             return 2
+    elif key == "auto_unlock":
+        print(
+            "auto_unlock is disabled: Profile Lock Guard is report-only because exclusive access "
+            "with Chromium's ProcessSingleton cannot be established externally.",
+            file=sys.stderr,
+        )
+        return 2
     elif key == "unlock_mode":
-        if val not in ("remove", "repoint"):
-            print("unlock_mode must be 'remove' or 'repoint'.", file=sys.stderr)
+        if val != "report":
+            print("unlock_mode is restricted to 'report' (report-only mode).", file=sys.stderr)
             return 2
-        cfg[key] = val
+        cfg[key] = "report"
     elif key == "scan_interval_seconds":
         try:
             parsed = int(val)
@@ -1408,8 +1293,11 @@ def cmd_install_service(args: argparse.Namespace) -> int:
             print(f"Refusing to overwrite unmanaged unit file: {unit_path}", file=sys.stderr)
             return 1
 
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
     program_path = Path(args.program).resolve() if args.program else Path(__file__).resolve()
+    if not program_path.is_file() or not os.access(program_path, os.X_OK):
+        print(f"Program path is not an executable file: {program_path}", file=sys.stderr)
+        return 1
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
     content = build_service_unit(program_path)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{SERVICE_NAME}.", dir=str(unit_path.parent))
@@ -1430,10 +1318,16 @@ def cmd_install_service(args: argparse.Namespace) -> int:
         if reload_res.returncode != 0:
             return reload_res.returncode
         if args.enable:
-            if not is_service_active():
+            was_active = is_service_active()
+            if not was_active:
                 _stop_standalone_daemon()
-            en_res = subprocess.run(["systemctl", "--user", "enable", "--now", SERVICE_NAME], check=False)
-            return en_res.returncode
+                en_res = subprocess.run(["systemctl", "--user", "enable", "--now", SERVICE_NAME], check=False)
+                return en_res.returncode
+            en_res = subprocess.run(["systemctl", "--user", "enable", SERVICE_NAME], check=False)
+            if en_res.returncode != 0:
+                return en_res.returncode
+            restart_res = subprocess.run(["systemctl", "--user", "restart", SERVICE_NAME], check=False)
+            return restart_res.returncode
     return 0
 
 
@@ -1484,12 +1378,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--wait-action", action="store_true", help="Wait for interactive notification action.")
     p_scan.set_defaults(func=cmd_scan)
 
-    p_unlock = sub.add_parser("unlock", help="Safely unlock stale foreign-host profile(s).")
-    p_unlock.add_argument("profile_dir", nargs="?", help="Specific profile directory to unlock.")
-    p_unlock.add_argument("--all", action="store_true", help="Unlock all detected stale profiles.")
-    p_unlock.add_argument("--mode", choices=("remove", "repoint"), help="Unlock strategy (default: config).")
-    p_unlock.add_argument("--allow-shared-fs", action="store_true", help="Allow unlocking profiles on network filesystems.")
-    p_unlock.add_argument("--dry-run", action="store_true", help="Show what would be unlocked without modifying files.")
+    p_unlock = sub.add_parser("unlock", help="Inspect stale foreign-host profile(s) and print manual cleanup commands (report-only).")
+    p_unlock.add_argument("profile_dir", nargs="?", help="Specific profile directory to inspect.")
+    p_unlock.add_argument("--all", action="store_true", help="Report manual cleanup commands for all detected stale profiles.")
+    p_unlock.add_argument("--mode", choices=("report", "remove", "repoint"), help="Report mode (always report-only; never mutates profile files).")
+    p_unlock.add_argument("--allow-shared-fs", action="store_true", help="Include profiles on network filesystems in manual cleanup report.")
+    p_unlock.add_argument("--dry-run", action="store_true", help="Report-only (always enabled).")
     p_unlock.add_argument("--json", action="store_true", help="Output JSON.")
     p_unlock.set_defaults(func=cmd_unlock)
 
@@ -1526,7 +1420,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_nlock = sub.add_parser("notify-lock", help=argparse.SUPPRESS)
     p_nlock.add_argument("profile_dir")
-    p_nlock.add_argument("--mode", choices=("remove", "repoint"), default=None)
+    p_nlock.add_argument("--mode", choices=("report", "remove", "repoint"), default=None)
     p_nlock.set_defaults(func=cmd_notify_lock)
 
     return parser

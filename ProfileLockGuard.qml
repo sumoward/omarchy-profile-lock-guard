@@ -138,8 +138,6 @@ BarWidget {
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         root.runAction(["scan", "--notify"])
-      } else if (mouseButton === Qt.MiddleButton) {
-        root.runAction(["unlock", "--all"])
       } else {
         root.popupOpen = !root.popupOpen
         if (root.popupOpen) root.refresh()
@@ -232,95 +230,51 @@ BarWidget {
               border.color: Commons.Color.urgent
               implicitHeight: lockRow.implicitHeight + 14
 
-              RowLayout {
+              ColumnLayout {
                 id: lockRow
                 anchors.fill: parent
                 anchors.margins: 7
-                spacing: 8
+                spacing: 4
 
-                ColumnLayout {
+                Text {
+                  text: modelData.app_name || "Browser profile"
+                  color: root.ftInk
+                  font.family: root.ftSerif
+                  font.pixelSize: 13
+                  font.bold: true
+                  elide: Text.ElideRight
                   Layout.fillWidth: true
-                  spacing: 2
-
-                  Text {
-                    text: modelData.app_name || "Browser profile"
-                    color: root.ftInk
-                    font.family: root.ftSerif
-                    font.pixelSize: 13
-                    font.bold: true
-                    elide: Text.ElideRight
-                    Layout.fillWidth: true
-                  }
-
-                  Text {
-                    text: "Locked by " + modelData.lock_host + " (PID " + modelData.lock_pid + ")" + (modelData.shared_fs ? " · Network FS" : "")
-                    color: root.ftMuted
-                    font.family: Commons.Style.fontFamily
-                    font.pixelSize: 10
-                    elide: Text.ElideMiddle
-                    Layout.fillWidth: true
-                  }
                 }
 
-                Rectangle {
-                  radius: 2
-                  color: modelData.shared_fs
-                    ? root.ftCard
-                    : (unlockOneArea.containsMouse ? root.ftClaret : root.ftPaper)
-                  border.width: 1
-                  border.color: modelData.shared_fs ? root.ftRule : root.ftClaret
-                  implicitWidth: unlockOneText.implicitWidth + 14
-                  implicitHeight: 24
+                Text {
+                  text: "Locked by " + modelData.lock_host + " (PID " + modelData.lock_pid + ")" + (modelData.shared_fs ? " · Network FS" : "")
+                  color: root.ftMuted
+                  font.family: Commons.Style.fontFamily
+                  font.pixelSize: 10
+                  elide: Text.ElideMiddle
+                  Layout.fillWidth: true
+                }
 
-                  Text {
-                    id: unlockOneText
-                    anchors.centerIn: parent
-                    text: modelData.shared_fs ? "CLI only" : "Unlock"
-                    color: modelData.shared_fs
-                      ? root.ftMuted
-                      : (unlockOneArea.containsMouse ? root.ftPaper : root.ftClaret)
-                    font.family: Commons.Style.fontFamily
-                    font.pixelSize: 11
-                    font.bold: !modelData.shared_fs
-                  }
-
-                  MouseArea {
-                    id: unlockOneArea
-                    anchors.fill: parent
-                    enabled: !modelData.shared_fs
-                    hoverEnabled: true
-                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onClicked: root.runAction(["unlock", modelData.profile_dir])
-                  }
+                Text {
+                  visible: Boolean(modelData.manual_command)
+                  text: modelData.manual_command || ""
+                  color: root.ftInk
+                  font.family: Commons.Style.fontFamily || "monospace"
+                  font.pixelSize: 10
+                  wrapMode: Text.WrapAnywhere
+                  Layout.fillWidth: true
                 }
               }
             }
           }
 
-          Rectangle {
+          Text {
             Layout.fillWidth: true
-            radius: 2
-            color: unlockAllArea.containsMouse ? root.ftClaret : root.ftCard
-            border.width: 1
-            border.color: root.ftClaret
-            implicitHeight: 28
-
-            Text {
-              anchors.centerIn: parent
-              text: "Unlock All Local Stale Locks"
-              color: unlockAllArea.containsMouse ? root.ftPaper : root.ftClaret
-              font.family: Commons.Style.fontFamily
-              font.pixelSize: 11
-              font.bold: true
-            }
-
-            MouseArea {
-              id: unlockAllArea
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.runAction(["unlock", "--all"])
-            }
+            text: "Report-only: close the browser first, then run the command above or use Chromium's Unlock Profile prompt."
+            color: root.ftMuted
+            font.family: Commons.Style.fontFamily
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
           }
         }
 
@@ -491,45 +445,7 @@ BarWidget {
           spacing: 8
 
           Text {
-            text: "Auto-unlock local locks"
-            color: root.ftInk
-            font.family: Commons.Style.fontFamily
-            font.pixelSize: 12
-            Layout.fillWidth: true
-          }
-
-          Rectangle {
-            radius: 2
-            color: root.autoUnlock ? root.ftClaret : root.ftCard
-            border.width: 1
-            border.color: root.autoUnlock ? root.ftClaret : root.ftRule
-            implicitWidth: autoLabel.implicitWidth + 18
-            implicitHeight: 26
-
-            Text {
-              id: autoLabel
-              anchors.centerIn: parent
-              text: root.autoUnlock ? "On" : "Off"
-              color: root.autoUnlock ? root.ftPaper : root.ftMuted
-              font.family: Commons.Style.fontFamily
-              font.pixelSize: 11
-              font.bold: true
-            }
-
-            MouseArea {
-              anchors.fill: parent
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.runAction(["set-config", "auto_unlock", "toggle"])
-            }
-          }
-        }
-
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: 8
-
-          Text {
-            text: "Profiles unlocked"
+            text: "Mode"
             color: root.ftMuted
             font.family: Commons.Style.fontFamily
             font.pixelSize: 12
@@ -537,10 +453,10 @@ BarWidget {
           }
 
           Text {
-            text: String(root.unlockedCount)
+            text: "Report-only"
             color: root.ftInk
             font.family: root.ftSerif
-            font.pixelSize: 13
+            font.pixelSize: 12
             font.bold: true
           }
         }
