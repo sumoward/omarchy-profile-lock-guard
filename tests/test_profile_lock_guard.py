@@ -209,51 +209,30 @@ class ScanAndUnlockTests(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_unlock_remove_mode_removes_only_singleton_symlinks(self) -> None:
+    def test_unlock_is_report_only_and_never_modifies_singleton_symlinks(self) -> None:
         chrome = self._make_profile("google-chrome", "old-laptop-10880")
         keep_file = chrome / "Preferences"
         keep_file.write_text("{}", encoding="utf-8")
 
-        dry = plg.unlock_profile(
-            chrome,
-            mode="remove",
-            dry_run=True,
-            current_host="current-host",
-            xdg_config=self.xdg_config,
-            home=self.home,
-            mounts_file=self.mounts,
-        )
-        self.assertTrue(dry["ok"])
-        self.assertTrue(dry["dry_run"])
-        self.assertTrue(os.path.islink(chrome / "SingletonLock"))
-
-        res = plg.unlock_profile(
-            chrome,
-            mode="remove",
-            current_host="current-host",
-            xdg_config=self.xdg_config,
-            home=self.home,
-            mounts_file=self.mounts,
-        )
-        self.assertTrue(res["ok"])
-        self.assertEqual(set(res["removed"]), {"SingletonLock", "SingletonSocket", "SingletonCookie"})
-        for name in plg.SINGLETON_FILES:
-            self.assertFalse(os.path.lexists(chrome / name))
+        for mode in ("report", "remove", "repoint"):
+            res = plg.unlock_profile(
+                chrome,
+                mode=mode,
+                current_host="current-host",
+                xdg_config=self.xdg_config,
+                home=self.home,
+                mounts_file=self.mounts,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["report_only"])
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["mode"], "report")
+            self.assertEqual(set(res["affected_files"]), {"SingletonLock", "SingletonSocket", "SingletonCookie"})
+            self.assertIn("rm -f --", res["manual_command"])
+            self.assertEqual(os.readlink(chrome / "SingletonLock"), "old-laptop-10880")
+            for name in plg.SINGLETON_FILES:
+                self.assertTrue(os.path.islink(chrome / name))
         self.assertTrue(keep_file.exists())
-
-    def test_unlock_repoint_mode_updates_symlink_atomically(self) -> None:
-        chrome = self._make_profile("google-chrome", f"old-laptop-{os.getpid()}")
-        res = plg.unlock_profile(
-            chrome,
-            mode="repoint",
-            current_host="new-box",
-            xdg_config=self.xdg_config,
-            home=self.home,
-            mounts_file=self.mounts,
-        )
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["new_target"], "new-box-2147483647")
-        self.assertEqual(os.readlink(chrome / "SingletonLock"), "new-box-2147483647")
 
     def test_unlock_blocks_network_fs_unless_forced(self) -> None:
         chrome = self._make_profile("google-chrome", "old-laptop-10880")
@@ -262,7 +241,7 @@ class ScanAndUnlockTests(unittest.TestCase):
 
         blocked = plg.unlock_profile(
             chrome,
-            mode="remove",
+            mode="report",
             allow_shared_fs=False,
             current_host="current-host",
             xdg_config=self.xdg_config,
@@ -275,7 +254,7 @@ class ScanAndUnlockTests(unittest.TestCase):
 
         forced = plg.unlock_profile(
             chrome,
-            mode="remove",
+            mode="report",
             allow_shared_fs=True,
             current_host="current-host",
             xdg_config=self.xdg_config,
@@ -283,7 +262,10 @@ class ScanAndUnlockTests(unittest.TestCase):
             mounts_file=nfs_mounts,
         )
         self.assertTrue(forced["ok"])
-        self.assertFalse(os.path.lexists(chrome / "SingletonLock"))
+        self.assertTrue(forced["report_only"])
+        self.assertIn("rm -f --", forced["manual_command"])
+        # Still report-only: never removes symlinks on disk.
+        self.assertTrue(os.path.islink(chrome / "SingletonLock"))
 
     def test_unreadable_mounts_file_fails_safe_and_blocks_unlock(self) -> None:
         chrome = self._make_profile("google-chrome", "old-laptop-10880")
@@ -321,7 +303,7 @@ class ScanAndUnlockTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertTrue(os.path.islink(chrome / "SingletonLock"))
 
-    def test_unlock_remove_skips_when_lock_replaced_before_unlink(self) -> None:
+    def test_unlock_skips_when_lock_replaced_during_inspection(self) -> None:
         chrome = self._make_profile("google-chrome", "old-laptop-10880")
         lock_path = chrome / "SingletonLock"
         real_inspect = plg.inspect_lock
@@ -337,40 +319,17 @@ class ScanAndUnlockTests(unittest.TestCase):
         with mock.patch.object(plg, "inspect_lock", side_effect=racing_inspect):
             res = plg.unlock_profile(
                 chrome,
-                mode="remove",
+                mode="report",
                 current_host="current-host",
                 xdg_config=self.xdg_config,
                 home=self.home,
                 mounts_file=self.mounts,
             )
             self.assertFalse(res["ok"])
+            self.assertTrue(res["report_only"])
             self.assertEqual(os.readlink(lock_path), "current-host-4242")
             self.assertTrue(os.path.islink(chrome / "SingletonSocket"))
             self.assertTrue(os.path.islink(chrome / "SingletonCookie"))
-
-    def test_unlock_repoint_skips_when_lock_replaced_before_replace(self) -> None:
-        chrome = self._make_profile("google-chrome", "old-laptop-10880")
-        lock_path = chrome / "SingletonLock"
-        real_symlink = plg.os.symlink
-
-        def racing_symlink(src: str, dst: Path | str, *args, **kwargs):
-            real_symlink(src, dst, *args, **kwargs)
-            if ".SingletonLock.repoint." in str(dst):
-                tmp = chrome / ".new-lock-repoint"
-                real_symlink("current-host-5151", tmp)
-                os.replace(tmp, lock_path)
-
-        with mock.patch.object(plg.os, "symlink", side_effect=racing_symlink):
-            res = plg.unlock_profile(
-                chrome,
-                mode="repoint",
-                current_host="current-host",
-                xdg_config=self.xdg_config,
-                home=self.home,
-                mounts_file=self.mounts,
-            )
-            self.assertFalse(res["ok"])
-            self.assertEqual(os.readlink(lock_path), "current-host-5151")
 
 
 class CliAndServiceTests(unittest.TestCase):
@@ -396,7 +355,7 @@ class CliAndServiceTests(unittest.TestCase):
             check=False,
         )
 
-    def test_status_scan_and_unlock_cli_roundtrip(self) -> None:
+    def test_status_scan_and_report_only_unlock_cli_roundtrip(self) -> None:
         chrome = Path(self.env["XDG_CONFIG_HOME"]) / "google-chrome"
         chrome.mkdir(parents=True)
         os.symlink("different-old-host-7777", chrome / "SingletonLock")
@@ -407,28 +366,35 @@ class CliAndServiceTests(unittest.TestCase):
         self.assertEqual(data["mode"], "alert")
         self.assertEqual(data["stale_count"], 1)
         self.assertEqual(data["stale_locks"][0]["lock_host"], "different-old-host")
+        self.assertIn("rm -f --", data["stale_locks"][0]["manual_command"])
 
         ul = self._run_cli("unlock", "--all", "--json")
         self.assertEqual(ul.returncode, 0, ul.stderr)
         ul_data = json.loads(ul.stdout)
-        self.assertEqual(ul_data["unlocked"], 1)
+        self.assertTrue(ul_data["report_only"])
+        self.assertEqual(ul_data["unlocked"], 0)
+        self.assertEqual(len(ul_data["results"]), 1)
+        self.assertIn("rm -f --", ul_data["results"][0]["manual_command"])
+        # Symlink must remain untouched on disk.
+        self.assertTrue(os.path.islink(chrome / "SingletonLock"))
 
-        st2 = self._run_cli("status", "--json")
-        self.assertEqual(st2.returncode, 0)
-        data2 = json.loads(st2.stdout)
-        self.assertEqual(data2["stale_count"], 0)
-        self.assertEqual(data2["unlocked_count"], 1)
-
-    def test_set_config_toggle_persists(self) -> None:
+    def test_set_config_toggle_persists_and_rejects_destructive_modes(self) -> None:
         r1 = self._run_cli("set-config", "notify", "toggle")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         st = self._run_cli("status", "--json")
         self.assertFalse(json.loads(st.stdout)["notify"])
 
-        r2 = self._run_cli("set-config", "unlock_mode", "repoint")
-        self.assertEqual(r2.returncode, 0, r2.stderr)
+        r2 = self._run_cli("set-config", "auto_unlock", "true")
+        self.assertEqual(r2.returncode, 2)
+
+        r3 = self._run_cli("set-config", "unlock_mode", "repoint")
+        self.assertEqual(r3.returncode, 2)
+
+        r4 = self._run_cli("set-config", "unlock_mode", "report")
+        self.assertEqual(r4.returncode, 0, r4.stderr)
         st2 = self._run_cli("status", "--json")
-        self.assertEqual(json.loads(st2.stdout)["unlock_mode"], "repoint")
+        self.assertEqual(json.loads(st2.stdout)["unlock_mode"], "report")
+        self.assertFalse(json.loads(st2.stdout)["auto_unlock"])
 
     def test_build_service_unit_quotes_spaced_paths(self) -> None:
         unit = plg.build_service_unit(Path("/home/my user/bin/omarchy-profile-lock-guard"))
@@ -516,7 +482,7 @@ class CliAndServiceTests(unittest.TestCase):
         self.assertIn("notify-lock", spawned[0])
         self.assertIn(str(chrome), spawned[0])
 
-    def test_notification_action_unlocks_profile(self) -> None:
+    def test_notification_is_report_only_and_never_unlinks_profile(self) -> None:
         chrome = Path(self.env["XDG_CONFIG_HOME"]) / "google-chrome"
         chrome.mkdir(parents=True)
         os.symlink("old-host-5555", chrome / "SingletonLock")
@@ -532,19 +498,20 @@ class CliAndServiceTests(unittest.TestCase):
             singleton_files=["SingletonLock"],
         )
 
-        called: list[str] = []
+        seen_cmds: list[list[str]] = []
 
         def fake_run(cmd, **_kwargs):
-            if cmd[0].endswith("notify-send") and "--action=unlock=Unlock profile" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, stdout="unlock\n", stderr="")
+            seen_cmds.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with mock.patch.object(plg.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name == "notify-send" else None):
             with mock.patch.object(plg.subprocess, "run", side_effect=fake_run):
-                plg._handle_notification_action(lock, mode="remove", on_unlocked=lambda item: called.append(item.profile_dir))
+                plg._handle_notification_action(lock, mode="remove")
 
-        self.assertFalse(os.path.lexists(chrome / "SingletonLock"))
-        self.assertEqual(called, [str(chrome)])
+        self.assertTrue(os.path.islink(chrome / "SingletonLock"))
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertFalse(any(arg.startswith("--action=") for arg in seen_cmds[0]))
+        self.assertIn("rm -f --", seen_cmds[0][-1])
 
 
 if __name__ == "__main__":
