@@ -562,6 +562,15 @@ class CliAndServiceTests(unittest.TestCase):
         self.assertIn(["systemctl", "--user", "enable", plg.SERVICE_NAME], calls)
         self.assertIn(["systemctl", "--user", "restart", plg.SERVICE_NAME], calls)
 
+    def test_install_service_rejects_missing_program_without_touching_unit(self) -> None:
+        unit_path = Path(self.env["XDG_CONFIG_HOME"]) / "systemd" / "user" / plg.SERVICE_NAME
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            rc = plg.cmd_install_service(
+                plg.argparse.Namespace(enable=True, program="/nonexistent/omarchy-profile-lock-guard")
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(unit_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

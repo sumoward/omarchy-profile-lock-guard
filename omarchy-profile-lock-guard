@@ -1293,8 +1293,11 @@ def cmd_install_service(args: argparse.Namespace) -> int:
             print(f"Refusing to overwrite unmanaged unit file: {unit_path}", file=sys.stderr)
             return 1
 
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
     program_path = Path(args.program).resolve() if args.program else Path(__file__).resolve()
+    if not program_path.is_file() or not os.access(program_path, os.X_OK):
+        print(f"Program path is not an executable file: {program_path}", file=sys.stderr)
+        return 1
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
     content = build_service_unit(program_path)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{SERVICE_NAME}.", dir=str(unit_path.parent))
