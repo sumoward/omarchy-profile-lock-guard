@@ -34,6 +34,18 @@ if [[ ( -e $program || -L $program ) && ! -L $bin ]]; then
 fi
 
 mkdir -p -- "${bin%/*}" "${program%/*}" "$state"
+service_was_active=0
+if command -v systemctl >/dev/null && systemctl --user is-active --quiet omarchy-profile-lock-guard.service 2>/dev/null; then
+  service_was_active=1
+  systemctl --user stop omarchy-profile-lock-guard.service || true
+fi
+daemon_was_running=0
+if [[ -x $program && -f $state/daemon.pid ]]; then
+  if "$program" stop >/dev/null 2>&1; then
+    daemon_was_running=1
+  fi
+fi
+
 staged_program=$(mktemp -- "${program%/*}/.omarchy-profile-lock-guard.XXXXXX")
 trap 'rm -f -- "$staged_program"' EXIT
 install -m 0755 -- "$root/omarchy-profile-lock-guard" "$staged_program"
@@ -41,6 +53,12 @@ mv -fT -- "$staged_program" "$program"
 trap - EXIT
 if [[ ! -L $bin ]]; then
   ln -s -- "$program" "$bin"
+fi
+
+if [[ $service_was_active -eq 1 ]]; then
+  systemctl --user start omarchy-profile-lock-guard.service || true
+elif [[ $daemon_was_running -eq 1 ]]; then
+  "$program" start >/dev/null 2>&1 || true
 fi
 
 if [[ $mode == native ]]; then

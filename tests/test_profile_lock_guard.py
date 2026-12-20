@@ -513,6 +513,55 @@ class CliAndServiceTests(unittest.TestCase):
         self.assertFalse(any(arg.startswith("--action=") for arg in seen_cmds[0]))
         self.assertIn("rm -f --", seen_cmds[0][-1])
 
+    def test_shared_fs_omits_manual_command_in_report_and_notification(self) -> None:
+        chrome = Path(self.env["XDG_CONFIG_HOME"]) / "google-chrome"
+        chrome.mkdir(parents=True)
+        os.symlink("desktop-host-5555", chrome / "SingletonLock")
+
+        lock = plg.StaleLock(
+            profile_dir=str(chrome),
+            app_name="Google Chrome",
+            lock_target="desktop-host-5555",
+            lock_host="desktop-host",
+            lock_pid=5555,
+            current_host=socket.gethostname(),
+            shared_fs=True,
+            singleton_files=["SingletonLock"],
+        )
+        self.assertIsNone(lock.to_dict()["manual_command"])
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(plg.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name == "notify-send" else None):
+            with mock.patch.object(plg.subprocess, "run", side_effect=fake_run):
+                plg._handle_notification_action(lock)
+
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertNotIn("rm -f --", seen_cmds[0][-1])
+        self.assertIn("desktop-host", seen_cmds[0][-1])
+
+    def test_install_service_enable_restarts_already_active_service(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            with mock.patch.object(plg.shutil, "which", return_value="/usr/bin/systemctl"):
+                with mock.patch.object(plg, "is_service_active", return_value=True):
+                    with mock.patch.object(plg.subprocess, "run", side_effect=fake_run):
+                        rc = plg.cmd_install_service(plg.argparse.Namespace(enable=True, program=None))
+                        self.assertEqual(rc, 0)
+
+        self.assertIn(["systemctl", "--user", "daemon-reload"], calls)
+        self.assertIn(["systemctl", "--user", "enable", plg.SERVICE_NAME], calls)
+        self.assertIn(["systemctl", "--user", "restart", plg.SERVICE_NAME], calls)
+
 
 if __name__ == "__main__":
     unittest.main()
