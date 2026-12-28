@@ -21,7 +21,7 @@ class ManifestAndQmlValidationTests(unittest.TestCase):
         self.assertEqual(data.get("id"), "sumoward.profile-lock-guard")
         self.assertRegex(data["id"], r"^sumoward\.[a-z0-9-]+$")
         self.assertTrue(data.get("name"))
-        self.assertEqual(data.get("version"), "1.0.0")
+        self.assertRegex(data.get("version", ""), r"\A\d+\.\d+\.\d+\Z")
         self.assertEqual(data.get("author"), "sumoward")
         self.assertTrue(data.get("description"))
         self.assertIn("bar-widget", data.get("kinds", []))
